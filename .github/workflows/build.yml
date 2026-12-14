@@ -18,9 +18,13 @@ jobs:
           cp app-build.gradle app/build.gradle
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
           cp MainActivity.kt app/src/main/java/com/example/vault/MainActivity.kt
+          mkdir -p app/src/main/res/mipmap-anydpi-v26 app/src/main/res/drawable
+          cp ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          cp ic_launcher_background.xml app/src/main/res/drawable/ic_launcher_background.xml
+          cp ic_launcher_foreground.xml app/src/main/res/drawable/ic_launcher_foreground.xml
+          cp ic_launcher_monochrome.xml app/src/main/res/drawable/ic_launcher_monochrome.xml
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: SecretFolder-apk
           path: app/build/outputs/apk/debug/app-debug.apk
-          
