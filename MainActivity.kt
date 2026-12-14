@@ -1,10 +1,16 @@
 package com.example.vault
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.content.SharedPreferences
-import android.graphics.BitmapFactory
+import android.content.res.ColorStateList
+import android.graphics.*
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.hardware.biometrics.BiometricPrompt
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -13,25 +19,46 @@ import android.os.CancellationSignal
 import android.os.Environment
 import android.provider.Settings
 import android.text.InputType
-import android.view.WindowManager
+import android.text.TextUtils
+import android.text.format.Formatter
+import android.view.*
+import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import java.io.File
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import kotlin.concurrent.thread
 
+// Palette: vault steel + brass
+private val BG = Color.parseColor("#17232C")
+private val PLATE = Color.parseColor("#22333F")
+private val DEEP = Color.parseColor("#101A21")
+private val RIVET = Color.parseColor("#3A5163")
+private val BRASS = Color.parseColor("#D4A94F")
+private val BONE = Color.parseColor("#ECE6D8")
+private val DIM = Color.parseColor("#8FA0AD")
+private val SIGNAL = Color.parseColor("#E4604F")
+
 class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var root: LinearLayout
     private lateinit var vaultDir: File
     private val base = "/storage/emulated/0"
+    private var gen = 0
+    private var dialRef: Dial? = null
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
         prefs = getSharedPreferences("v", MODE_PRIVATE)
         vaultDir = File(filesDir, "vault").apply { mkdirs() }
-        root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 100, 40, 40) }
+        root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(BG)
+            setPadding(dp(18), dp(28), dp(18), dp(18))
+        }
         setContentView(root)
         showLock()
     }
@@ -44,8 +71,35 @@ class MainActivity : Activity() {
         return android.util.Base64.encodeToString(k, 0)
     }
 
-    private fun tv(t: String, size: Float) = TextView(this).apply { text = t; textSize = size; setPadding(0, 12, 0, 12) }
-    private fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+    // ---------- Helpers ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun shape(fill: Int, r: Int, stroke: Int = 0) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = r.toFloat(); if (stroke != 0) setStroke(dp(1), stroke)
+    }
+    private fun press(bg: GradientDrawable) = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, null)
+    private fun lp(w: Int, h: Int, wt: Float = 0f, m: Int = 0) =
+        LinearLayout.LayoutParams(w, h, wt).apply { setMargins(m, m, m, m) }
+
+    private fun tv(t: String, size: Float, color: Int = BONE, bold: Boolean = false) = TextView(this).apply {
+        text = t; textSize = size; setTextColor(color)
+        typeface = if (bold) Typeface.create("sans-serif-condensed", Typeface.BOLD) else Typeface.create("sans-serif", Typeface.NORMAL)
+        setPadding(0, dp(3), 0, dp(3))
+    }
+
+    // kind 0 = primary (brass), 1 = secondary (plate), 2 = ghost
+    private fun btn(t: String, kind: Int = 1, f: () -> Unit) = Button(this).apply {
+        text = t; isAllCaps = false; textSize = 15f; minHeight = 0; minimumHeight = 0
+        stateListAnimator = null
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(if (kind == 0) BG else if (kind == 1) BONE else BRASS)
+        background = press(when (kind) {
+            0 -> shape(BRASS, dp(14))
+            1 -> shape(PLATE, dp(14), RIVET)
+            else -> shape(Color.TRANSPARENT, dp(14))
+        })
+        setOnClickListener { f() }
+    }
+
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun rel(f: File) = f.relativeTo(vaultDir).path
     private fun isImg(f: File) = f.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
@@ -56,35 +110,198 @@ class MainActivity : Activity() {
     }
     private fun sorted(d: File) = d.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
 
+    private fun show(b: AlertDialog.Builder) {
+        val d = b.create()
+        d.window?.setBackgroundDrawable(shape(PLATE, dp(22), RIVET))
+        d.show()
+        d.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(BRASS)
+        d.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(DIM)
+    }
+
     private fun ask(title: String, init: String = "", cb: (String) -> Unit) {
-        val e = EditText(this).apply { setText(init) }
-        AlertDialog.Builder(this).setTitle(title).setView(e)
+        val e = EditText(this).apply {
+            setText(init); setTextColor(BONE); backgroundTintList = ColorStateList.valueOf(BRASS)
+        }
+        val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(e) }
+        show(AlertDialog.Builder(this).setTitle(title).setView(box)
             .setPositiveButton("OK") { _, _ -> if (e.text.isNotBlank()) cb(e.text.toString().trim()) }
-            .setNegativeButton("Cancel", null).show()
+            .setNegativeButton("Cancel", null))
+    }
+
+    // ---------- Custom views ----------
+    // The vault dial: ticks turn as you type, dots show digits entered.
+    private inner class Dial : View(this@MainActivity) {
+        var count = 0
+        var angle = 0f
+        var tint = BRASS
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var anim: ValueAnimator? = null
+
+        fun turn(by: Float, ms: Long = 220) {
+            anim?.cancel()
+            val from = angle
+            anim = ValueAnimator.ofFloat(from, from + by).apply {
+                duration = ms
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { angle = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+
+        override fun onDraw(c: Canvas) {
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = minOf(cx, cy) - dp(14)
+            p.style = Paint.Style.FILL; p.color = PLATE; c.drawCircle(cx, cy, r, p)
+            p.style = Paint.Style.STROKE; p.strokeWidth = dp(2).toFloat(); p.color = RIVET; c.drawCircle(cx, cy, r, p)
+
+            c.save(); c.rotate(angle, cx, cy)
+            p.strokeCap = Paint.Cap.ROUND
+            for (i in 0 until 60) {
+                val major = i % 5 == 0
+                p.color = if (major) tint else RIVET
+                p.strokeWidth = dp(if (major) 3 else 2).toFloat()
+                val y0 = cy - r + dp(10)
+                c.save(); c.rotate(i * 6f, cx, cy)
+                c.drawLine(cx, y0, cx, y0 + dp(if (major) 12 else 7), p)
+                c.restore()
+            }
+            c.restore()
+
+            // fixed pointer
+            p.style = Paint.Style.FILL; p.color = tint
+            val tri = Path().apply {
+                moveTo(cx - dp(7), cy - r - dp(13)); lineTo(cx + dp(7), cy - r - dp(13)); lineTo(cx, cy - r - dp(1)); close()
+            }
+            c.drawPath(tri, p)
+
+            // inner face
+            val ri = r * 0.6f
+            p.color = DEEP; c.drawCircle(cx, cy, ri, p)
+            p.style = Paint.Style.STROKE; p.strokeWidth = dp(2).toFloat(); p.color = RIVET; c.drawCircle(cx, cy, ri, p)
+            p.style = Paint.Style.FILL; p.color = tint
+            if (count == 0) {
+                c.drawCircle(cx, cy - ri * 0.18f, ri * 0.2f, p)
+                val stem = Path().apply {
+                    moveTo(cx - ri * 0.09f, cy - ri * 0.05f); lineTo(cx + ri * 0.09f, cy - ri * 0.05f)
+                    lineTo(cx + ri * 0.17f, cy + ri * 0.48f); lineTo(cx - ri * 0.17f, cy + ri * 0.48f); close()
+                }
+                c.drawPath(stem, p)
+            } else {
+                val n = minOf(count, 10)
+                val gap = dp(13).toFloat()
+                val x0 = cx - (n - 1) * gap / 2f
+                for (i in 0 until n) c.drawCircle(x0 + i * gap, cy, dp(4).toFloat(), p)
+            }
+        }
+    }
+
+    // Small drawn file-type glyphs: 0 folder, 1 image, 2 file
+    private inner class Glyph(val kind: Int) : View(this@MainActivity) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(c: Canvas) {
+            val w = width.toFloat(); val h = height.toFloat()
+            p.strokeJoin = Paint.Join.ROUND; p.strokeWidth = dp(2).toFloat()
+            when (kind) {
+                0 -> {
+                    p.style = Paint.Style.FILL; p.color = BRASS
+                    c.drawRoundRect(RectF(0f, h * 0.16f, w * 0.45f, h * 0.5f), w * 0.08f, w * 0.08f, p)
+                    c.drawRoundRect(RectF(0f, h * 0.28f, w, h * 0.88f), w * 0.12f, w * 0.12f, p)
+                    p.color = Color.parseColor("#B8902F")
+                    c.drawRoundRect(RectF(0f, h * 0.46f, w, h * 0.88f), w * 0.12f, w * 0.12f, p)
+                }
+                1 -> {
+                    p.style = Paint.Style.STROKE; p.color = DIM
+                    c.drawRoundRect(RectF(dp(1).toFloat(), h * 0.14f, w - dp(1), h * 0.86f), w * 0.12f, w * 0.12f, p)
+                    p.style = Paint.Style.FILL
+                    p.color = BRASS; c.drawCircle(w * 0.68f, h * 0.38f, w * 0.09f, p)
+                    p.color = DIM
+                    c.drawPath(Path().apply {
+                        moveTo(w * 0.1f, h * 0.8f); lineTo(w * 0.4f, h * 0.5f); lineTo(w * 0.58f, h * 0.7f)
+                        lineTo(w * 0.72f, h * 0.58f); lineTo(w * 0.9f, h * 0.8f); close()
+                    }, p)
+                }
+                else -> {
+                    p.style = Paint.Style.STROKE; p.color = DIM
+                    c.drawPath(Path().apply {
+                        moveTo(w * 0.2f, h * 0.1f); lineTo(w * 0.62f, h * 0.1f); lineTo(w * 0.82f, h * 0.3f)
+                        lineTo(w * 0.82f, h * 0.9f); lineTo(w * 0.2f, h * 0.9f); close()
+                        moveTo(w * 0.62f, h * 0.1f); lineTo(w * 0.62f, h * 0.3f); lineTo(w * 0.82f, h * 0.3f)
+                    }, p)
+                }
+            }
+        }
     }
 
     // ---------- Lock ----------
+    private fun unlock() {
+        val g = gen
+        dialRef?.turn(360f, 420)
+        root.postDelayed({
+            if (g == gen) root.animate().alpha(0f).setDuration(160).withEndAction {
+                root.alpha = 1f
+                if (g == gen) showVault()
+            }
+        }, 420)
+    }
+
     private fun showLock() {
+        gen++
+        root.animate().cancel(); root.alpha = 1f
         root.removeAllViews()
+        root.gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
         val first = !prefs.contains("h")
-        root.addView(tv(if (first) "Create a PIN" else "Vault locked", 24f))
-        val pin = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            hint = "PIN (min 4 digits)"
+        val hint = if (first) "Choose a PIN, 4 digits or more" else "Enter your PIN"
+        val pin = StringBuilder()
+
+        root.addView(tv("Secret Folder", 22f, BONE, true).apply { gravity = Gravity.CENTER; letterSpacing = 0.06f })
+        val dial = Dial()
+        dialRef = dial
+        root.addView(dial, lp(dp(220), dp(220)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(8) })
+        val status = tv(hint, 14f, DIM).apply { gravity = Gravity.CENTER }
+        root.addView(status, lp(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(10) })
+
+        fun fail(msg: String) {
+            pin.setLength(0); dial.count = 0; dial.tint = SIGNAL; dial.invalidate()
+            status.text = msg; status.setTextColor(SIGNAL)
+            dial.performHapticFeedback(HapticFeedbackConstants.REJECT)
+            ObjectAnimator.ofFloat(dial, "translationX", 0f, 22f, -22f, 14f, -14f, 0f).setDuration(340).start()
+            dial.postDelayed({ dial.tint = BRASS; dial.invalidate(); status.text = hint; status.setTextColor(DIM) }, 900)
         }
-        root.addView(pin)
-        root.addView(btn(if (first) "Save PIN" else "Unlock") {
-            val p = pin.text.toString()
+
+        fun submit() {
+            val p = pin.toString()
             if (first) {
-                if (p.length < 4) toast("Min 4 digits") else {
+                if (p.length < 4) fail("Min 4 digits") else {
                     val s = System.nanoTime().toString()
                     prefs.edit().putString("s", s).putString("h", hash(p, s)).apply()
-                    showVault()
+                    unlock()
                 }
-            } else if (hash(p, prefs.getString("s", "")!!) == prefs.getString("h", "")) showVault()
-            else toast("Wrong PIN")
-        })
-        if (!first) root.addView(btn("Use fingerprint") { bio() })
+            } else if (hash(p, prefs.getString("s", "")!!) == prefs.getString("h", "")) unlock()
+            else fail("Wrong PIN")
+        }
+
+        val rows = listOf(listOf("1", "2", "3"), listOf("4", "5", "6"), listOf("7", "8", "9"),
+            listOf("←", "0", if (first) "Set" else "Open"))
+        rows.forEach { r ->
+            val line = LinearLayout(this)
+            r.forEach { k ->
+                val go = k == "Set" || k == "Open"
+                val b = btn(k, if (go) 0 else 1) {
+                    dial.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    when {
+                        go -> submit()
+                        k == "←" -> if (pin.isNotEmpty()) { pin.setLength(pin.length - 1); dial.turn(-36f, 160) }
+                        else -> { pin.append(k); dial.turn(36f, 160) }
+                    }
+                    if (!go) { dial.count = pin.length; dial.invalidate() }
+                }
+                b.textSize = if (k.length > 1) 16f else 22f
+                line.addView(b, lp(0, dp(50), 1f, dp(5)))
+            }
+            root.addView(line, lp(-1, -2))
+        }
+        if (!first) root.addView(btn("Use fingerprint", 2) { bio() }, lp(-1, dp(46), 0f, dp(4)))
     }
 
     private fun bio() {
@@ -93,33 +310,73 @@ class MainActivity : Activity() {
             BiometricPrompt.Builder(this).setTitle("Unlock vault")
                 .setNegativeButton("Cancel", ex) { _, _ -> }.build()
                 .authenticate(CancellationSignal(), ex, object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) { showVault() }
+                    override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) { unlock() }
                 })
         } catch (e: Exception) { toast("Biometrics unavailable") }
     }
 
     // ---------- Vault view ----------
+    private fun rowView(f: File) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = press(shape(PLATE, dp(16)))
+        addView(Glyph(if (f.isDirectory) 0 else if (isImg(f)) 1 else 2), lp(dp(34), dp(34)).apply { rightMargin = dp(14) })
+        val t = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+        t.addView(tv(f.name, 16f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+        val n = f.list()?.size ?: 0
+        t.addView(tv(if (f.isDirectory) (if (n == 1) "1 item" else "$n items") else Formatter.formatShortFileSize(this@MainActivity, f.length()), 12f, DIM))
+        addView(t, lp(0, -2, 1f))
+    }
+
     private fun showVault(dir: File = vaultDir) {
         root.removeAllViews()
+        root.gravity = Gravity.TOP
         val top = dir == vaultDir
-        root.addView(tv(if (top) "Secret Folder" else rel(dir), if (top) 24f else 16f))
-        root.addView(btn("+ Add files/folders here") { startBrowse(dir) })
-        root.addView(btn("New folder") { ask("Folder name") { n -> File(dir, n).mkdirs(); showVault(dir) } })
-        if (!top) root.addView(btn("⬆ Up") { showVault(dir.parentFile!!) })
         val items = sorted(dir)
-        val lv = ListView(this)
-        lv.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1,
-            items.map { (if (it.isDirectory) "📁 " else "📄 ") + it.name })
+
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        if (!top) head.addView(btn("←") { showVault(dir.parentFile!!) }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(tv(if (top) "Secret Folder" else dir.name, 24f, BONE, true))
+        titles.addView(tv(if (top) (if (items.size == 1) "1 item hidden" else "${items.size} items hidden") else rel(dir), 13f, DIM).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.START
+        })
+        head.addView(titles, lp(0, -2, 1f))
+        head.addView(btn("Lock", 2) { showLock() }, lp(-2, dp(42)))
+        root.addView(head, lp(-1, -2).apply { bottomMargin = dp(12) })
+
+        val acts = LinearLayout(this)
+        acts.addView(btn("Add files", 0) { startBrowse(dir) }, lp(0, dp(48), 1f, dp(4)))
+        acts.addView(btn("New folder", 1) { ask("Folder name") { n -> File(dir, n).mkdirs(); showVault(dir) } }, lp(0, dp(48), 1f, dp(4)))
+        root.addView(acts, lp(-1, -2).apply { bottomMargin = dp(8) })
+
+        if (items.isEmpty()) {
+            root.addView(tv("Nothing in here yet.\nTap Add files to move things in from your phone.", 15f, DIM).apply {
+                gravity = Gravity.CENTER; setPadding(dp(24), dp(48), dp(24), 0)
+            }, lp(-1, -2))
+            return
+        }
+        val lv = ListView(this).apply {
+            divider = null; dividerHeight = dp(8)
+            selector = ColorDrawable(Color.TRANSPARENT)
+            clipToPadding = false; setPadding(0, dp(4), 0, dp(8))
+        }
+        lv.adapter = object : BaseAdapter() {
+            override fun getCount() = items.size
+            override fun getItem(i: Int) = items[i]
+            override fun getItemId(i: Int) = i.toLong()
+            override fun getView(i: Int, cv: View?, p: ViewGroup?): View = rowView(items[i])
+        }
         lv.setOnItemClickListener { _, _, i, _ ->
             val f = items[i]
             if (f.isDirectory) showVault(f) else if (isImg(f)) viewImage(f, dir) else toast("Long-press for options")
         }
         lv.setOnItemLongClickListener { _, _, i, _ -> options(items[i], dir); true }
-        root.addView(lv)
+        root.addView(lv, lp(-1, 0, 1f))
     }
 
     private fun options(f: File, dir: File) {
-        AlertDialog.Builder(this).setTitle(f.name)
+        show(AlertDialog.Builder(this).setTitle(f.name)
             .setItems(arrayOf("Restore to original place", "Export copy to Download/Exported", "Rename", "Delete")) { _, w ->
                 when (w) {
                     0 -> {
@@ -142,17 +399,20 @@ class MainActivity : Activity() {
                         } else toast("Rename failed")
                         showVault(dir)
                     }
-                    3 -> AlertDialog.Builder(this).setTitle("Delete ${f.name} permanently?")
+                    3 -> show(AlertDialog.Builder(this).setTitle("Delete ${f.name} permanently?")
                         .setPositiveButton("Delete") { _, _ ->
                             thread { f.deleteRecursively(); runOnUiThread { showVault(dir) } }
-                        }.setNegativeButton("Cancel", null).show()
+                        }.setNegativeButton("Cancel", null))
                 }
-            }.show()
+            })
     }
 
     private fun viewImage(f: File, back: File) {
         root.removeAllViews()
-        root.addView(btn("⬅ Back") { showVault(back) })
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        head.addView(btn("←") { showVault(back) }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
+        head.addView(tv(f.name, 16f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, lp(0, -2, 1f))
+        root.addView(head, lp(-1, -2).apply { bottomMargin = dp(10) })
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(f.path, o)
         var s = 1
@@ -160,9 +420,9 @@ class MainActivity : Activity() {
         val bmp = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })
         root.addView(ImageView(this).apply {
             setImageBitmap(bmp)
+            background = shape(DEEP, dp(16))
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        })
+        }, lp(-1, 0, 1f))
     }
 
     // ---------- Device browser ----------
@@ -177,24 +437,38 @@ class MainActivity : Activity() {
 
     private fun browse(dir: File, dest: File) {
         root.removeAllViews()
+        root.gravity = Gravity.TOP
         val atBase = dir.path == base
         val entries = ArrayList<File>()
         val labels = ArrayList<String>()
-        if (!atBase) { entries.add(dir.parentFile!!); labels.add("⬆  ..") }
-        sorted(dir).forEach { entries.add(it); labels.add((if (it.isDirectory) "📁 " else "") + it.name) }
+        if (!atBase) { entries.add(dir.parentFile!!); labels.add("↑  Up one level") }
+        sorted(dir).forEach { entries.add(it); labels.add((if (it.isDirectory) "▸  " else "") + it.name) }
         val lv = ListView(this)
         lv.choiceMode = ListView.CHOICE_MODE_MULTIPLE
-        lv.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, labels)
+        lv.divider = ColorDrawable(RIVET); lv.dividerHeight = 1
+        lv.adapter = object : ArrayAdapter<String>(this@MainActivity, android.R.layout.simple_list_item_multiple_choice, labels) {
+            override fun getView(i: Int, cv: View?, p: ViewGroup): View {
+                val v = super.getView(i, cv, p) as CheckedTextView
+                v.setTextColor(if (entries[i].isDirectory) BRASS else BONE)
+                v.checkMarkTintList = ColorStateList.valueOf(BRASS)
+                return v
+            }
+        }
         lv.setOnItemClickListener { _, _, i, _ -> if (entries[i].isDirectory) browse(entries[i], dest) }
-        root.addView(tv(dir.path, 13f))
-        root.addView(btn("Hide ticked files") {
+
+        root.addView(tv("Pick what to hide", 22f, BONE, true))
+        root.addView(tv(dir.path, 13f, DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START },
+            lp(-1, -2).apply { bottomMargin = dp(10) })
+        val r1 = LinearLayout(this)
+        r1.addView(btn("Hide ticked files", 0) {
             val sel = lv.checkedItemPositions
             val srcs = entries.indices.filter { sel[it] && !entries[it].isDirectory }.map { entries[it] }
             if (srcs.isEmpty()) toast("Tick some files first") else hideItems(srcs, dest)
-        })
-        if (!atBase) root.addView(btn("Hide THIS folder") { hideItems(listOf(dir), dest) })
-        root.addView(btn("Cancel") { showVault(dest) })
-        root.addView(lv)
+        }, lp(0, dp(48), 1.5f, dp(4)))
+        r1.addView(btn("Cancel", 1) { showVault(dest) }, lp(0, dp(48), 1f, dp(4)))
+        root.addView(r1, lp(-1, -2))
+        if (!atBase) root.addView(btn("Hide this folder", 1) { hideItems(listOf(dir), dest) }, lp(-1, dp(48), 0f, dp(4)))
+        root.addView(lv, lp(-1, 0, 1f).apply { topMargin = dp(6) })
     }
 
     private fun hideItems(srcs: List<File>, dest: File) {
