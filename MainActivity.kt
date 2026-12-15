@@ -5,9 +5,9 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.*
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -50,6 +50,8 @@ class MainActivity : Activity() {
     private var dialRef: Dial? = null
     private var onBack: (() -> Unit)? = null
     private var full = false
+    private var lockShown = false
+    private val pinBuf = StringBuilder()
     private var viewToken = 0
     private var vHead: View? = null
     private var vBar: View? = null
@@ -74,6 +76,13 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() { super.onStop(); showLock() }
+
+    // Rotation no longer recreates the activity (see manifest configChanges), so the app
+    // stays unlocked. Only the lock screen needs a re-layout, keeping any digits typed.
+    override fun onConfigurationChanged(c: Configuration) {
+        super.onConfigurationChanged(c)
+        if (lockShown) showLock(keepPin = true)
+    }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() { val b = onBack; if (b != null) b() else super.onBackPressed() }
@@ -376,6 +385,7 @@ class MainActivity : Activity() {
 
     // ---------- Lock ----------
     private fun unlock() {
+        lockShown = false
         val g = gen
         dialRef?.turn(360f, 420)
         root.postDelayed({
@@ -386,22 +396,44 @@ class MainActivity : Activity() {
         }, 420)
     }
 
-    private fun showLock() {
+    private fun showLock(keepPin: Boolean = false) {
         gen++
         leaveViewer()
+        lockShown = true
+        if (!keepPin) pinBuf.setLength(0)
         root.animate().cancel(); root.alpha = 1f
         root.removeAllViews()
-        root.gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+        val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        root.gravity = Gravity.TOP
+        root.setPadding(dp(18), if (land) dp(8) else dp(28), dp(18), if (land) dp(8) else dp(18))
         val first = !prefs.contains("h")
         val hint = if (first) "Choose a PIN, 4 digits or more" else "Enter your PIN"
-        val pin = StringBuilder()
+        val pin = pinBuf
 
-        root.addView(tv("Secret Folder", 22f, BONE, true).apply { gravity = Gravity.CENTER; letterSpacing = 0.06f })
+        // Portrait: one centred column. Landscape: dial on the left, keypad on the right.
+        // Everything sits in a ScrollView so nothing can ever be cut off on a short screen.
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        val right = if (land) LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER } else left
+        val wrap = LinearLayout(this).apply {
+            orientation = if (land) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        wrap.addView(left, if (land) lp(0, -2, 1f) else lp(-1, -2))
+        if (land) wrap.addView(right, lp(0, -2, 1f))
+        root.addView(ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(wrap, FrameLayout.LayoutParams(-1, -2))
+        }, lp(-1, -1))
+
+        left.addView(tv("Secret Folder", 22f, BONE, true).apply { gravity = Gravity.CENTER; letterSpacing = 0.06f })
+        val ds = if (land) dp(150) else dp(220)
         val dial = Dial()
         dialRef = dial
-        root.addView(dial, lp(dp(220), dp(220)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(8) })
-        val status = tv(hint, 14f, DIM).apply { gravity = Gravity.CENTER }
-        root.addView(status, lp(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(10) })
+        dial.count = pin.length
+        left.addView(dial, lp(ds, ds).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(8) })
+        val status = tv(if (pin.isEmpty()) hint else "${pin.length} digits", 14f, DIM).apply { gravity = Gravity.CENTER }
+        left.addView(status, lp(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(10) })
 
         fun fail(msg: String) {
             pin.setLength(0); dial.count = 0; dial.tint = SIGNAL; dial.invalidate()
@@ -440,15 +472,15 @@ class MainActivity : Activity() {
                     }
                 }
                 b.textSize = if (k.length > 1) 16f else 22f
-                line.addView(b, lp(0, dp(50), 1f, dp(5)))
+                line.addView(b, lp(0, if (land) dp(42) else dp(50), 1f, if (land) dp(3) else dp(5)))
             }
-            root.addView(line, lp(-1, -2))
+            right.addView(line, lp(-1, -2))
         }
         if (!first) {
             val alt = LinearLayout(this)
-            alt.addView(btn("Use fingerprint", 2) { bio() }, lp(0, dp(46), 1f, dp(2)))
-            alt.addView(btn("Forgot PIN?", 2) { resetPin() }, lp(0, dp(46), 1f, dp(2)))
-            root.addView(alt, lp(-1, -2))
+            alt.addView(btn("Use fingerprint", 2) { bio() }, lp(0, if (land) dp(40) else dp(46), 1f, dp(2)))
+            alt.addView(btn("Forgot PIN?", 2) { resetPin() }, lp(0, if (land) dp(40) else dp(46), 1f, dp(2)))
+            right.addView(alt, lp(-1, -2))
         }
     }
 
@@ -514,6 +546,8 @@ class MainActivity : Activity() {
 
     private fun showVault(dir: File = vaultDir, focus: File? = null, focusTop: Int = 0) {
         leaveViewer()
+        lockShown = false
+        root.setPadding(dp(18), dp(28), dp(18), dp(18))
         root.removeAllViews()
         root.gravity = Gravity.TOP
         val top = dir == vaultDir
@@ -644,7 +678,6 @@ class MainActivity : Activity() {
                 it.hide(WindowInsets.Type.systemBars())
             } else it.show(WindowInsets.Type.systemBars())
         }
-        requestedOrientation = if (on) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
     private fun viewMedia(m: List<File>, i: Int, dir: File, top: Int) {
