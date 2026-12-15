@@ -11,6 +11,7 @@ import android.graphics.*
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -103,10 +104,67 @@ class MainActivity : Activity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun rel(f: File) = f.relativeTo(vaultDir).path
     private fun isImg(f: File) = f.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
-    private fun uniq(dir: File, name: String): File {
-        var d = File(dir, name)
-        if (d.exists()) d = File(dir, name + "_" + System.currentTimeMillis())
-        return d
+    // A name that doesn't exist yet: "a.jpg" -> "a (1).jpg"
+    private fun fresh(dir: File, name: String): File {
+        var t = File(dir, name)
+        val n = t.nameWithoutExtension
+        val e = if (t.extension.isEmpty()) "" else "." + t.extension
+        var i = 1
+        while (t.exists()) { t = File(dir, "$n ($i)$e"); i++ }
+        return t
+    }
+
+    // Move s to d. Folders merge into an existing folder; files that clash get renamed. Nothing is overwritten.
+    private fun place(s: File, d: File): Boolean {
+        if (s.isDirectory) {
+            if (!d.exists() && s.renameTo(d)) return true
+            d.mkdirs()
+            var ok = true
+            s.listFiles()?.forEach { if (!place(it, File(d, it.name))) ok = false }
+            if (ok) s.delete()
+            return ok
+        }
+        val t = if (d.exists()) fresh(d.parentFile!!, d.name) else d
+        t.parentFile?.mkdirs()
+        if (s.renameTo(t)) return true
+        return try { s.copyTo(t); s.delete(); true } catch (e: Exception) { t.delete(); false }
+    }
+
+    // Copy a file or whole folder tree, keeping the folder structure. Never overwrites.
+    private fun copyTree(s: File, d: File, done: MutableList<String>): Boolean {
+        if (s.isDirectory) {
+            d.mkdirs()
+            var ok = true
+            s.listFiles()?.forEach { if (!copyTree(it, File(d, it.name), done)) ok = false }
+            return ok
+        }
+        val t = fresh(d.parentFile!!, d.name)
+        t.parentFile?.mkdirs()
+        return try { s.copyTo(t); done.add(t.path); true } catch (e: Exception) { t.delete(); false }
+    }
+
+    // Where a vault item goes back to (works for files inside hidden folders too)
+    private fun origin(f: File): File {
+        var cur: File? = f
+        while (cur != null && cur != vaultDir) {
+            val o = prefs.getString("o_" + rel(cur), null)
+            if (o != null) return File(o, f.relativeTo(cur.parentFile!!).path)
+            cur = cur.parentFile
+        }
+        return File("$base/Restored", f.name)
+    }
+    private fun clearKeys(f: File) {
+        val k = "o_" + rel(f)
+        val ed = prefs.edit()
+        prefs.all.keys.filter { it == k || it.startsWith("$k/") }.forEach { ed.remove(it) }
+        ed.apply()
+    }
+    private fun rekey(a: String, b: String) {
+        val ed = prefs.edit()
+        prefs.all.forEach { (k, v) ->
+            if (k == "o_$a" || k.startsWith("o_$a/")) ed.remove(k).putString("o_" + b + k.removePrefix("o_$a"), v as String)
+        }
+        ed.apply()
     }
     private fun sorted(d: File) = d.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
 
@@ -118,9 +176,10 @@ class MainActivity : Activity() {
         d.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(DIM)
     }
 
-    private fun ask(title: String, init: String = "", cb: (String) -> Unit) {
+    private fun ask(title: String, init: String = "", pw: Boolean = false, cb: (String) -> Unit) {
         val e = EditText(this).apply {
             setText(init); setTextColor(BONE); backgroundTintList = ColorStateList.valueOf(BRASS)
+            if (pw) inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
         }
         val box = FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(e) }
         show(AlertDialog.Builder(this).setTitle(title).setView(box)
@@ -301,7 +360,12 @@ class MainActivity : Activity() {
             }
             root.addView(line, lp(-1, -2))
         }
-        if (!first) root.addView(btn("Use fingerprint", 2) { bio() }, lp(-1, dp(46), 0f, dp(4)))
+        if (!first) {
+            val alt = LinearLayout(this)
+            alt.addView(btn("Use fingerprint", 2) { bio() }, lp(0, dp(46), 1f, dp(2)))
+            alt.addView(btn("Forgot PIN?", 2) { resetPin() }, lp(0, dp(46), 1f, dp(2)))
+            root.addView(alt, lp(-1, -2))
+        }
     }
 
     private fun bio() {
@@ -313,6 +377,42 @@ class MainActivity : Activity() {
                     override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) { unlock() }
                 })
         } catch (e: Exception) { toast("Biometrics unavailable") }
+    }
+
+    // Forgot PIN: prove it's you with fingerprint or the phone's own lock, then pick a new PIN. Files stay put.
+    private fun resetPin() {
+        try {
+            val ex = mainExecutor
+            BiometricPrompt.Builder(this).setTitle("Reset PIN")
+                .setSubtitle("Confirm with your fingerprint or phone lock")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                .build()
+                .authenticate(CancellationSignal(), ex, object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) {
+                        prefs.edit().remove("h").remove("s").apply()
+                        showLock()
+                    }
+                    override fun onAuthenticationError(code: Int, msg: CharSequence?) { toast(msg?.toString() ?: "Cancelled") }
+                })
+        } catch (e: Exception) { toast("Set a phone lock screen first") }
+    }
+
+    private fun exportAll(dir: File) {
+        if (sorted(dir).isEmpty()) { toast("Nothing to export"); return }
+        val out = File("$base/Download/Exported", if (dir == vaultDir) "" else rel(dir))
+        val shown = out.path.removePrefix("$base/")
+        show(AlertDialog.Builder(this).setTitle("Export everything here?")
+            .setMessage("Copies all files into $shown and keeps your folder structure. The vault keeps its own copies.")
+            .setPositiveButton("Export") { _, _ ->
+                toast("Exporting, please wait…")
+                thread {
+                    val done = ArrayList<String>()
+                    var ok = true
+                    sorted(dir).forEach { if (!copyTree(it, File(out, it.name), done)) ok = false }
+                    if (done.isNotEmpty()) MediaScannerConnection.scanFile(this, done.toTypedArray(), null, null)
+                    runOnUiThread { toast(if (ok) "Exported ${done.size} files" else "Some files failed") }
+                }
+            }.setNegativeButton("Cancel", null))
     }
 
     // ---------- Vault view ----------
@@ -348,7 +448,19 @@ class MainActivity : Activity() {
         val acts = LinearLayout(this)
         acts.addView(btn("Add files", 0) { startBrowse(dir) }, lp(0, dp(48), 1f, dp(4)))
         acts.addView(btn("New folder", 1) { ask("Folder name") { n -> File(dir, n).mkdirs(); showVault(dir) } }, lp(0, dp(48), 1f, dp(4)))
-        root.addView(acts, lp(-1, -2).apply { bottomMargin = dp(8) })
+        root.addView(acts, lp(-1, -2))
+        val acts2 = LinearLayout(this)
+        acts2.addView(btn("Export all", 1) { exportAll(dir) }, lp(0, dp(44), 1f, dp(4)))
+        if (top) acts2.addView(btn("Change PIN", 1) {
+            ask("New PIN, 4 digits or more", "", true) { p ->
+                if (p.length < 4) toast("Min 4 digits") else {
+                    val sl = System.nanoTime().toString()
+                    prefs.edit().putString("s", sl).putString("h", hash(p, sl)).apply()
+                    toast("PIN changed")
+                }
+            }
+        }, lp(0, dp(44), 1f, dp(4)))
+        root.addView(acts2, lp(-1, -2).apply { bottomMargin = dp(8) })
 
         if (items.isEmpty()) {
             root.addView(tv("Nothing in here yet.\nTap Add files to move things in from your phone.", 15f, DIM).apply {
@@ -380,27 +492,31 @@ class MainActivity : Activity() {
             .setItems(arrayOf("Restore to original place", "Export copy to Download/Exported", "Rename", "Delete")) { _, w ->
                 when (w) {
                     0 -> {
-                        val parent = File(prefs.getString("o_" + rel(f), "$base/Restored")!!)
-                        prefs.edit().remove("o_" + rel(f)).apply()
-                        moveAll(listOf(f to uniq(parent, f.name))) { showVault(dir) }
+                        val t = origin(f)
+                        clearKeys(f)
+                        moveAll(listOf(f to t)) {
+                            toast("Restored to " + (t.parent ?: "").removePrefix("$base/"))
+                            showVault(dir)
+                        }
                     }
                     1 -> thread {
                         val out = File("$base/Download/Exported").apply { mkdirs() }
-                        val d = uniq(out, f.name)
-                        val ok = try { f.copyRecursively(d, true) } catch (e: Exception) { false }
-                        MediaScannerConnection.scanFile(this, arrayOf(d.path), null, null)
+                        val done = ArrayList<String>()
+                        val ok = copyTree(f, File(out, f.name), done)
+                        if (done.isNotEmpty()) MediaScannerConnection.scanFile(this, done.toTypedArray(), null, null)
                         runOnUiThread { toast(if (ok) "Exported" else "Failed") }
                     }
                     2 -> ask("New name", f.name) { n ->
                         val d = File(dir, n)
-                        val old = prefs.getString("o_" + rel(f), null)
-                        if (f.renameTo(d)) {
-                            if (old != null) prefs.edit().remove("o_" + rel(f)).putString("o_" + rel(d), old).apply()
-                        } else toast("Rename failed")
+                        if (d.exists()) toast("That name is already taken") else {
+                            val a = rel(f); val b = rel(d)
+                            if (f.renameTo(d)) rekey(a, b) else toast("Rename failed")
+                        }
                         showVault(dir)
                     }
                     3 -> show(AlertDialog.Builder(this).setTitle("Delete ${f.name} permanently?")
                         .setPositiveButton("Delete") { _, _ ->
+                            clearKeys(f)
                             thread { f.deleteRecursively(); runOnUiThread { showVault(dir) } }
                         }.setNegativeButton("Cancel", null))
                 }
@@ -467,16 +583,27 @@ class MainActivity : Activity() {
         }, lp(0, dp(48), 1.5f, dp(4)))
         r1.addView(btn("Cancel", 1) { showVault(dest) }, lp(0, dp(48), 1f, dp(4)))
         root.addView(r1, lp(-1, -2))
-        if (!atBase) root.addView(btn("Hide this folder", 1) { hideItems(listOf(dir), dest) }, lp(-1, dp(48), 0f, dp(4)))
+        val r2 = LinearLayout(this)
+        var all = false
+        var sa: Button? = null
+        sa = btn("Select all", 1) {
+            all = !all
+            entries.indices.forEach { if (!entries[it].isDirectory) lv.setItemChecked(it, all) }
+            sa?.text = if (all) "Clear" else "Select all"
+        }
+        r2.addView(sa, lp(0, dp(48), 1f, dp(4)))
+        if (!atBase) r2.addView(btn("Hide this folder", 1) { hideItems(listOf(dir), dest) }, lp(0, dp(48), 1f, dp(4)))
+        root.addView(r2, lp(-1, -2))
         root.addView(lv, lp(-1, 0, 1f).apply { topMargin = dp(6) })
     }
 
     private fun hideItems(srcs: List<File>, dest: File) {
         val ed = prefs.edit()
-        val jobs = srcs.map { s ->
-            val d = uniq(dest, s.name)
-            ed.putString("o_" + rel(d), s.parent)
-            s to d
+        val jobs = srcs.map { f ->
+            // folders merge into a same-named vault folder; files that clash are renamed
+            val d = if (f.isDirectory) File(dest, f.name) else fresh(dest, f.name)
+            if (!prefs.contains("o_" + rel(d))) ed.putString("o_" + rel(d), f.parent)
+            f to d
         }
         ed.apply()
         moveAll(jobs) { showVault(dest) }
@@ -486,13 +613,8 @@ class MainActivity : Activity() {
         toast("Moving, please wait…")
         thread {
             var ok = true
-            for ((s, d) in jobs) {
-                try {
-                    d.parentFile?.mkdirs()
-                    if (!s.renameTo(d)) {
-                        if (s.copyRecursively(d, true)) s.deleteRecursively() else { d.deleteRecursively(); ok = false }
-                    }
-                } catch (e: Exception) { ok = false }
+            for ((f, d) in jobs) {
+                try { if (!place(f, d)) ok = false } catch (e: Exception) { ok = false }
             }
             val paths = jobs.flatMap { listOf(it.first.path, it.second.path) }.filter { it.startsWith(base) }
             if (paths.isNotEmpty()) MediaScannerConnection.scanFile(this, paths.toTypedArray(), null, null)
