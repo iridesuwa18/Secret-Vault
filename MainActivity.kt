@@ -5,6 +5,7 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.*
@@ -47,6 +48,14 @@ class MainActivity : Activity() {
     private val base = "/storage/emulated/0"
     private var gen = 0
     private var dialRef: Dial? = null
+    private var onBack: (() -> Unit)? = null
+    private var full = false
+    private var viewToken = 0
+    private var vHead: View? = null
+    private var vBar: View? = null
+    private var vExit: View? = null
+    private var video: VideoView? = null
+    private var mctl: MediaController? = null
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -65,6 +74,9 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() { super.onStop(); showLock() }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() { val b = onBack; if (b != null) b() else super.onBackPressed() }
 
     private fun hash(p: String, salt: String): String {
         val k = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
@@ -104,6 +116,7 @@ class MainActivity : Activity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun rel(f: File) = f.relativeTo(vaultDir).path
     private fun isImg(f: File) = f.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+    private fun isVid(f: File) = f.extension.lowercase() in listOf("mp4", "m4v", "mkv", "webm", "3gp", "mov", "avi")
     // A name that doesn't exist yet: "a.jpg" -> "a (1).jpg"
     private fun fresh(dir: File, name: String): File {
         var t = File(dir, name)
@@ -247,11 +260,72 @@ class MainActivity : Activity() {
                 }
                 c.drawPath(stem, p)
             } else {
-                val n = minOf(count, 10)
-                val gap = dp(13).toFloat()
+                val n = minOf(count, 16)
+                val gap = minOf(dp(13).toFloat(), ri * 1.6f / n)
                 val x0 = cx - (n - 1) * gap / 2f
                 for (i in 0 until n) c.drawCircle(x0 + i * gap, cy, dp(4).toFloat(), p)
             }
+        }
+    }
+
+    // Image view with pinch zoom, drag to pan, double-tap to zoom in / back out
+    private inner class ZoomView : ImageView(this@MainActivity) {
+        private val m = Matrix()
+        private val v = FloatArray(9)
+        private var base = 1f
+        private val sd = ScaleGestureDetector(this@MainActivity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean { zoomBy(d.scaleFactor, d.focusX, d.focusY); return true }
+        })
+        private val gd = GestureDetector(this@MainActivity, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (cur() > base * 1.05f) fit() else zoomBy(base * 2.5f / cur(), e.x, e.y)
+                return true
+            }
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+                m.postTranslate(-dx, -dy); clamp(); imageMatrix = m; return true
+            }
+        })
+
+        init { scaleType = ScaleType.MATRIX }
+
+        private fun cur(): Float { m.getValues(v); return v[Matrix.MSCALE_X] }
+
+        fun setBitmap(b: Bitmap) { setImageBitmap(b); fit() }
+
+        private fun fit() {
+            val d = drawable ?: return
+            val dw = d.intrinsicWidth.toFloat(); val dh = d.intrinsicHeight.toFloat()
+            if (dw <= 0f || dh <= 0f || width == 0 || height == 0) return
+            base = minOf(width / dw, height / dh)
+            m.reset(); m.postScale(base, base)
+            m.postTranslate((width - dw * base) / 2f, (height - dh * base) / 2f)
+            imageMatrix = m
+        }
+
+        private fun zoomBy(f: Float, px: Float, py: Float) {
+            val c = cur()
+            val k = (c * f).coerceIn(base, base * 6f) / c
+            m.postScale(k, k, px, py); clamp(); imageMatrix = m
+        }
+
+        private fun clamp() {
+            val d = drawable ?: return
+            val r = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat())
+            m.mapRect(r)
+            var dx = 0f; var dy = 0f
+            if (r.width() <= width) dx = (width - r.width()) / 2f - r.left
+            else if (r.left > 0f) dx = -r.left else if (r.right < width) dx = width - r.right
+            if (r.height() <= height) dy = (height - r.height()) / 2f - r.top
+            else if (r.top > 0f) dy = -r.top else if (r.bottom < height) dy = height - r.bottom
+            m.postTranslate(dx, dy)
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { super.onSizeChanged(w, h, ow, oh); fit() }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            sd.onTouchEvent(e)
+            if (!sd.isInProgress) gd.onTouchEvent(e)
+            return true
         }
     }
 
@@ -280,6 +354,14 @@ class MainActivity : Activity() {
                         lineTo(w * 0.72f, h * 0.58f); lineTo(w * 0.9f, h * 0.8f); close()
                     }, p)
                 }
+                3 -> {
+                    p.style = Paint.Style.STROKE; p.color = DIM
+                    c.drawRoundRect(RectF(dp(1).toFloat(), h * 0.14f, w - dp(1), h * 0.86f), w * 0.12f, w * 0.12f, p)
+                    p.style = Paint.Style.FILL; p.color = BRASS
+                    c.drawPath(Path().apply {
+                        moveTo(w * 0.4f, h * 0.33f); lineTo(w * 0.4f, h * 0.67f); lineTo(w * 0.69f, h * 0.5f); close()
+                    }, p)
+                }
                 else -> {
                     p.style = Paint.Style.STROKE; p.color = DIM
                     c.drawPath(Path().apply {
@@ -306,6 +388,7 @@ class MainActivity : Activity() {
 
     private fun showLock() {
         gen++
+        leaveViewer()
         root.animate().cancel(); root.alpha = 1f
         root.removeAllViews()
         root.gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
@@ -325,7 +408,7 @@ class MainActivity : Activity() {
             status.text = msg; status.setTextColor(SIGNAL)
             dial.performHapticFeedback(HapticFeedbackConstants.REJECT)
             ObjectAnimator.ofFloat(dial, "translationX", 0f, 22f, -22f, 14f, -14f, 0f).setDuration(340).start()
-            dial.postDelayed({ dial.tint = BRASS; dial.invalidate(); status.text = hint; status.setTextColor(DIM) }, 900)
+            dial.postDelayed({ dial.tint = BRASS; dial.invalidate(); status.text = if (pin.isEmpty()) hint else "${pin.length} digits"; status.setTextColor(DIM) }, 900)
         }
 
         fun submit() {
@@ -348,12 +431,13 @@ class MainActivity : Activity() {
                 val go = k == "Set" || k == "Open"
                 val b = btn(k, if (go) 0 else 1) {
                     dial.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    when {
-                        go -> submit()
-                        k == "←" -> if (pin.isNotEmpty()) { pin.setLength(pin.length - 1); dial.turn(-36f, 160) }
-                        else -> { pin.append(k); dial.turn(36f, 160) }
+                    if (go) submit() else {
+                        if (k == "←") { if (pin.isNotEmpty()) { pin.setLength(pin.length - 1); dial.turn(-36f, 160) } }
+                        else { pin.append(k); dial.turn(36f, 160) }
+                        dial.count = pin.length; dial.invalidate()
+                        status.setTextColor(DIM)
+                        status.text = if (pin.isEmpty()) hint else "${pin.length} digits"
                     }
-                    if (!go) { dial.count = pin.length; dial.invalidate() }
                 }
                 b.textSize = if (k.length > 1) 16f else 22f
                 line.addView(b, lp(0, dp(50), 1f, dp(5)))
@@ -420,7 +504,7 @@ class MainActivity : Activity() {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(14), dp(12), dp(14), dp(12))
         background = press(shape(PLATE, dp(16)))
-        addView(Glyph(if (f.isDirectory) 0 else if (isImg(f)) 1 else 2), lp(dp(34), dp(34)).apply { rightMargin = dp(14) })
+        addView(Glyph(if (f.isDirectory) 0 else if (isImg(f)) 1 else if (isVid(f)) 3 else 2), lp(dp(34), dp(34)).apply { rightMargin = dp(14) })
         val t = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
         t.addView(tv(f.name, 16f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
         val n = f.list()?.size ?: 0
@@ -428,10 +512,12 @@ class MainActivity : Activity() {
         addView(t, lp(0, -2, 1f))
     }
 
-    private fun showVault(dir: File = vaultDir) {
+    private fun showVault(dir: File = vaultDir, focus: File? = null, focusTop: Int = 0) {
+        leaveViewer()
         root.removeAllViews()
         root.gravity = Gravity.TOP
         val top = dir == vaultDir
+        if (!top) onBack = { showVault(dir.parentFile!!) }
         val items = sorted(dir)
 
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
@@ -481,10 +567,19 @@ class MainActivity : Activity() {
         }
         lv.setOnItemClickListener { _, _, i, _ ->
             val f = items[i]
-            if (f.isDirectory) showVault(f) else if (isImg(f)) viewImage(f, dir) else toast("Long-press for options")
+            if (f.isDirectory) showVault(f)
+            else if (isImg(f) || isVid(f)) {
+                val m = items.filter { isImg(it) || isVid(it) }
+                val t = lv.getChildAt(i - lv.firstVisiblePosition)?.top ?: 0
+                viewMedia(m, m.indexOf(f), dir, t)
+            } else toast("Long-press for options")
         }
         lv.setOnItemLongClickListener { _, _, i, _ -> options(items[i], dir); true }
         root.addView(lv, lp(-1, 0, 1f))
+        if (focus != null) {
+            val k = items.indexOf(focus)
+            if (k >= 0) lv.post { lv.setSelectionFromTop(k, focusTop) }
+        }
     }
 
     private fun options(f: File, dir: File) {
@@ -523,22 +618,82 @@ class MainActivity : Activity() {
             })
     }
 
-    private fun viewImage(f: File, back: File) {
+    // ---------- Media viewer (images + videos, prev/next, fullscreen video) ----------
+    private fun stopMedia() {
+        try { mctl?.hide(); video?.stopPlayback() } catch (e: Exception) { }
+        mctl = null; video = null
+    }
+
+    private fun leaveViewer() {
+        viewToken++
+        stopMedia()
+        if (full) setFull(false)
+        onBack = null
+    }
+
+    private fun setFull(on: Boolean) {
+        full = on
+        val g = if (on) View.GONE else View.VISIBLE
+        vHead?.visibility = g; vBar?.visibility = g
+        vExit?.visibility = if (on) View.VISIBLE else View.GONE
+        root.setBackgroundColor(if (on) Color.BLACK else BG)
+        if (on) root.setPadding(0, 0, 0, 0) else root.setPadding(dp(18), dp(28), dp(18), dp(18))
+        window.insetsController?.let {
+            if (on) {
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                it.hide(WindowInsets.Type.systemBars())
+            } else it.show(WindowInsets.Type.systemBars())
+        }
+        requestedOrientation = if (on) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    private fun viewMedia(m: List<File>, i: Int, dir: File, top: Int) {
+        stopMedia()
+        val f = m[i]
+        val token = ++viewToken
         root.removeAllViews()
+        root.gravity = Gravity.TOP
+        onBack = { if (full) setFull(false) else showVault(dir, f, top) }
+
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        head.addView(btn("←") { showVault(back) }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
+        head.addView(btn("←") { showVault(dir, f, top) }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
         head.addView(tv(f.name, 16f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, lp(0, -2, 1f))
+        head.addView(tv("${i + 1} / ${m.size}", 13f, DIM))
         root.addView(head, lp(-1, -2).apply { bottomMargin = dp(10) })
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(f.path, o)
-        var s = 1
-        while (o.outWidth / s > 2048 || o.outHeight / s > 2048) s *= 2
-        val bmp = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })
-        root.addView(ImageView(this).apply {
-            setImageBitmap(bmp)
-            background = shape(DEEP, dp(16))
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }, lp(-1, 0, 1f))
+
+        val stage = FrameLayout(this).apply { background = shape(DEEP, dp(16)) }
+        if (isVid(f)) {
+            val vv = VideoView(this)
+            val mc = MediaController(this)
+            mc.setAnchorView(vv)
+            vv.setMediaController(mc)
+            vv.setOnPreparedListener { vv.start() }
+            vv.setOnErrorListener { _, _, _ -> toast("Can't play this video"); true }
+            vv.setVideoPath(f.path)
+            stage.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            video = vv; mctl = mc
+        } else {
+            val iv = ZoomView()
+            stage.addView(iv, FrameLayout.LayoutParams(-1, -1))
+            thread {
+                val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(f.path, o)
+                var sm = 1
+                while (o.outWidth / sm > 2048 || o.outHeight / sm > 2048) sm *= 2
+                val bmp = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = sm })
+                runOnUiThread { if (token == viewToken) iv.setBitmap(bmp) }
+            }
+        }
+        val exit = btn("Exit fullscreen", 1) { setFull(false) }.apply { visibility = View.GONE }
+        stage.addView(exit, FrameLayout.LayoutParams(-2, dp(40), Gravity.TOP or Gravity.END).apply { setMargins(dp(12), dp(12), dp(12), dp(12)) })
+        root.addView(stage, lp(-1, 0, 1f))
+
+        val bar = LinearLayout(this)
+        bar.addView(btn("‹  Prev") { viewMedia(m, (i - 1 + m.size) % m.size, dir, top) }, lp(0, dp(52), 1f, dp(4)))
+        if (isVid(f)) bar.addView(btn("Fullscreen", 0) { setFull(true) }, lp(0, dp(52), 1.2f, dp(4)))
+        bar.addView(btn("Next  ›") { viewMedia(m, (i + 1) % m.size, dir, top) }, lp(0, dp(52), 1f, dp(4)))
+        root.addView(bar, lp(-1, -2).apply { topMargin = dp(8) })
+        vHead = head; vBar = bar; vExit = exit
     }
 
     // ---------- Device browser ----------
@@ -552,6 +707,8 @@ class MainActivity : Activity() {
     }
 
     private fun browse(dir: File, dest: File) {
+        leaveViewer()
+        onBack = { showVault(dest) }
         root.removeAllViews()
         root.gravity = Gravity.TOP
         val atBase = dir.path == base
