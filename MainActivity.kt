@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.media.MediaPlayer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
@@ -27,6 +28,8 @@ import android.view.*
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import java.io.File
+import java.security.MessageDigest
+import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import kotlin.concurrent.thread
@@ -56,8 +59,15 @@ class MainActivity : Activity() {
     private var vHead: View? = null
     private var vBar: View? = null
     private var vExit: View? = null
-    private var video: VideoView? = null
-    private var mctl: MediaController? = null
+    private var mp: MediaPlayer? = null
+    private var vSurf: Surface? = null
+    private var vTick: Runnable? = null
+    // slideshow state
+    private var ssOn = false
+    private var ssPaused = false
+    private var ssMs = 5000L
+    private var ssVideoFull = true
+    private var ssTick: Runnable? = null
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -90,7 +100,22 @@ class MainActivity : Activity() {
     private fun hash(p: String, salt: String): String {
         val k = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
             .generateSecret(PBEKeySpec(p.toCharArray(), salt.toByteArray(), 100000, 256)).encoded
-        return android.util.Base64.encodeToString(k, 0)
+        // NO_WRAP: the old default flag appended a hidden newline to the stored hash
+        return android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP)
+    }
+
+    // Save a new PIN with a random salt. commit() writes to disk right now, so it can't be lost.
+    private fun savePin(p: String) {
+        val raw = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val salt = raw.joinToString("") { "%02x".format(it) }
+        prefs.edit().putString("s", salt).putString("h", hash(p, salt)).commit()
+    }
+
+    // trim() keeps PINs saved by the old version working
+    private fun pinOk(p: String): Boolean {
+        val salt = prefs.getString("s", null) ?: return false
+        val saved = prefs.getString("h", null) ?: return false
+        return MessageDigest.isEqual(hash(p, salt).toByteArray(), saved.trim().toByteArray())
     }
 
     // ---------- Helpers ----------
@@ -282,6 +307,7 @@ class MainActivity : Activity() {
         private val m = Matrix()
         private val v = FloatArray(9)
         private var base = 1f
+        var onTap: (() -> Unit)? = null
         private val sd = ScaleGestureDetector(this@MainActivity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean { zoomBy(d.scaleFactor, d.focusX, d.focusY); return true }
         })
@@ -293,6 +319,7 @@ class MainActivity : Activity() {
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
                 m.postTranslate(-dx, -dy); clamp(); imageMatrix = m; return true
             }
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap?.invoke(); return true }
         })
 
         init { scaleType = ScaleType.MATRIX }
@@ -331,6 +358,81 @@ class MainActivity : Activity() {
 
         override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { super.onSizeChanged(w, h, ow, oh); fit() }
 
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            sd.onTouchEvent(e)
+            if (!sd.isInProgress) gd.onTouchEvent(e)
+            return true
+        }
+    }
+
+    // Pinch zoom, drag to pan and double-tap zoom for a video. It transforms its one child
+    // (a TextureView, which honours scale/translation, unlike VideoView's SurfaceView).
+    private inner class ZoomFrame : FrameLayout(this@MainActivity) {
+        private var s = 1f
+        private var tx = 0f
+        private var ty = 0f
+        private var vw = 0
+        private var vh = 0
+        private var cw = 0f
+        private var ch = 0f
+        var onTap: (() -> Unit)? = null
+        private val sd = ScaleGestureDetector(this@MainActivity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean { zoomTo(s * d.scaleFactor, d.focusX, d.focusY); return true }
+        })
+        private val gd = GestureDetector(this@MainActivity, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (s > 1.05f) zoomTo(1f, e.x, e.y) else zoomTo(2.5f, e.x, e.y)
+                return true
+            }
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+                if (s > 1f) { tx -= dx; ty -= dy; applyXform() }
+                return true
+            }
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean { onTap?.invoke(); return true }
+        })
+
+        fun setVideoSize(w: Int, h: Int) { vw = w; vh = h; post { relayout() } }
+
+        // Size the child to the video's aspect ratio so zoom/pan limits follow the picture, not the black bars
+        private fun relayout() {
+            val c = getChildAt(0) ?: return
+            if (width == 0 || height == 0) return
+            if (vw > 0 && vh > 0) {
+                val f = minOf(width / vw.toFloat(), height / vh.toFloat())
+                cw = vw * f; ch = vh * f
+                val l = c.layoutParams
+                if (l.width != cw.toInt() || l.height != ch.toInt()) { l.width = cw.toInt(); l.height = ch.toInt(); c.layoutParams = l }
+            } else { cw = width.toFloat(); ch = height.toFloat() }
+            applyXform()
+        }
+
+        private fun zoomTo(target: Float, fx: Float, fy: Float) {
+            val ns = target.coerceIn(1f, 6f)
+            val k = ns / s
+            tx = (fx - width / 2f) * (1 - k) + k * tx
+            ty = (fy - height / 2f) * (1 - k) + k * ty
+            s = ns
+            if (s <= 1.001f) { tx = 0f; ty = 0f }
+            applyXform()
+        }
+
+        private fun applyXform() {
+            val c = getChildAt(0) ?: return
+            val mx = maxOf(0f, (cw * s - width) / 2f)
+            val my = maxOf(0f, (ch * s - height) / 2f)
+            tx = tx.coerceIn(-mx, mx); ty = ty.coerceIn(-my, my)
+            c.pivotX = c.width / 2f; c.pivotY = c.height / 2f
+            c.scaleX = s; c.scaleY = s; c.translationX = tx; c.translationY = ty
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            s = 1f; tx = 0f; ty = 0f
+            post { relayout() }
+        }
+
+        // We handle every touch ourselves; taps are reported through onTap
+        override fun onInterceptTouchEvent(e: MotionEvent) = true
         override fun onTouchEvent(e: MotionEvent): Boolean {
             sd.onTouchEvent(e)
             if (!sd.isInProgress) gd.onTouchEvent(e)
@@ -447,11 +549,10 @@ class MainActivity : Activity() {
             val p = pin.toString()
             if (first) {
                 if (p.length < 4) fail("Min 4 digits") else {
-                    val s = System.nanoTime().toString()
-                    prefs.edit().putString("s", s).putString("h", hash(p, s)).apply()
+                    savePin(p)
                     unlock()
                 }
-            } else if (hash(p, prefs.getString("s", "")!!) == prefs.getString("h", "")) unlock()
+            } else if (pinOk(p)) unlock()
             else fail("Wrong PIN")
         }
 
@@ -505,7 +606,7 @@ class MainActivity : Activity() {
                 .build()
                 .authenticate(CancellationSignal(), ex, object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult?) {
-                        prefs.edit().remove("h").remove("s").apply()
+                        prefs.edit().remove("h").remove("s").commit()
                         showLock()
                     }
                     override fun onAuthenticationError(code: Int, msg: CharSequence?) { toast(msg?.toString() ?: "Cancelled") }
@@ -574,8 +675,7 @@ class MainActivity : Activity() {
         if (top) acts2.addView(btn("Change PIN", 1) {
             ask("New PIN, 4 digits or more", "", true) { p ->
                 if (p.length < 4) toast("Min 4 digits") else {
-                    val sl = System.nanoTime().toString()
-                    prefs.edit().putString("s", sl).putString("h", hash(p, sl)).apply()
+                    savePin(p)
                     toast("PIN changed")
                 }
             }
@@ -652,14 +752,19 @@ class MainActivity : Activity() {
             })
     }
 
-    // ---------- Media viewer (images + videos, prev/next, fullscreen video) ----------
+    // ---------- Media viewer (images + videos, prev/next, fullscreen, zoom, slideshow) ----------
     private fun stopMedia() {
-        try { mctl?.hide(); video?.stopPlayback() } catch (e: Exception) { }
-        mctl = null; video = null
+        vTick?.let { root.removeCallbacks(it) }
+        vTick = null
+        try { mp?.release() } catch (e: Exception) { }
+        mp = null
+        try { vSurf?.release() } catch (e: Exception) { }
+        vSurf = null
     }
 
     private fun leaveViewer() {
         viewToken++
+        ssOn = false; ssPaused = false; ssCancel(); keepOn(false)
         stopMedia()
         if (full) setFull(false)
         onBack = null
@@ -669,7 +774,7 @@ class MainActivity : Activity() {
         full = on
         val g = if (on) View.GONE else View.VISIBLE
         vHead?.visibility = g; vBar?.visibility = g
-        vExit?.visibility = if (on) View.VISIBLE else View.GONE
+        vExit?.visibility = if (on && !ssOn) View.VISIBLE else View.GONE
         root.setBackgroundColor(if (on) Color.BLACK else BG)
         if (on) root.setPadding(0, 0, 0, 0) else root.setPadding(dp(18), dp(28), dp(18), dp(18))
         window.insetsController?.let {
@@ -680,13 +785,75 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun keepOn(on: Boolean) {
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun clock(ms: Int): String { val t = maxOf(ms, 0) / 1000; return "%d:%02d".format(t / 60, t % 60) }
+
+    // ---------- Slideshow ----------
+    private val ssSteps = intArrayOf(1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 120)
+
+    private fun ssCancel() { ssTick?.let { root.removeCallbacks(it) }; ssTick = null }
+
+    private fun endSlideshow() {
+        ssOn = false; ssPaused = false; ssCancel(); keepOn(false); setFull(false)
+    }
+
+    // Photos (and videos, if "play to the end" is off) move on after the timer.
+    // Videos set to play to the end move on from their completion listener instead.
+    private fun ssSchedule(m: List<File>, i: Int, dir: File, top: Int) {
+        ssCancel()
+        if (!ssOn || ssPaused) return
+        val f = m[i]
+        if (isVid(f) && ssVideoFull) return
+        if (m.size == 1 && isImg(f)) return
+        val tk = viewToken
+        val r = Runnable { if (ssOn && !ssPaused && tk == viewToken) viewMedia(m, (i + 1) % m.size, dir, top) }
+        ssTick = r
+        root.postDelayed(r, ssMs)
+    }
+
+    private fun slideshowDialog(go: () -> Unit) {
+        var k = ssSteps.indexOf(prefs.getInt("ss_sec", 5)).let { if (it < 0) 3 else it }
+        val lbl = tv("", 22f, BONE, true).apply { gravity = Gravity.CENTER }
+        fun upd() { lbl.text = if (ssSteps[k] == 1) "1 second" else "${ssSteps[k]} seconds" }
+        upd()
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(btn("−") { if (k > 0) { k--; upd() } }, lp(dp(60), dp(48)))
+        row.addView(lbl, lp(0, -2, 1f))
+        row.addView(btn("+") { if (k < ssSteps.size - 1) { k++; upd() } }, lp(dp(60), dp(48)))
+        val cb = CheckBox(this).apply {
+            text = "Let videos play to the end"
+            isChecked = prefs.getBoolean("ss_vid", true)
+            setTextColor(BONE); buttonTintList = ColorStateList.valueOf(BRASS)
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        box.addView(tv("Time on each photo", 14f, DIM))
+        box.addView(row, lp(-1, -2))
+        box.addView(cb, lp(-1, -2).apply { topMargin = dp(10) })
+        box.addView(tv("If unticked, videos also switch after the timer.", 12f, DIM))
+        show(AlertDialog.Builder(this).setTitle("Slideshow").setView(box)
+            .setPositiveButton("Start") { _, _ ->
+                ssMs = ssSteps[k] * 1000L
+                ssVideoFull = cb.isChecked
+                prefs.edit().putInt("ss_sec", ssSteps[k]).putBoolean("ss_vid", ssVideoFull).apply()
+                go()
+            }.setNegativeButton("Cancel", null))
+    }
+
     private fun viewMedia(m: List<File>, i: Int, dir: File, top: Int) {
         stopMedia()
+        ssCancel()
         val f = m[i]
         val token = ++viewToken
         root.removeAllViews()
         root.gravity = Gravity.TOP
-        onBack = { if (full) setFull(false) else showVault(dir, f, top) }
+        val stopSs = { endSlideshow(); viewMedia(m, i, dir, top) }
+        onBack = { if (ssOn) stopSs() else if (full) setFull(false) else showVault(dir, f, top) }
+        val goNext = { viewMedia(m, (i + 1) % m.size, dir, top) }
+        val goPrev = { viewMedia(m, (i - 1 + m.size) % m.size, dir, top) }
 
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         head.addView(btn("←") { showVault(dir, f, top) }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
@@ -695,18 +862,131 @@ class MainActivity : Activity() {
         root.addView(head, lp(-1, -2).apply { bottomMargin = dp(10) })
 
         val stage = FrameLayout(this).apply { background = shape(DEEP, dp(16)) }
+        var tap: () -> Unit = { }
+
+        // Slideshow controls: tap the picture to show them, they hide again after 3 seconds
+        if (ssOn) {
+            val ctl = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = shape(0xE6101A21.toInt(), dp(18), RIVET)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            val autoHide = Runnable { if (!ssPaused) ctl.visibility = View.GONE }
+            fun reveal() {
+                ctl.visibility = View.VISIBLE
+                ctl.removeCallbacks(autoHide)
+                if (!ssPaused) ctl.postDelayed(autoHide, 3000)
+            }
+            var pb: Button? = null
+            pb = btn(if (ssPaused) "Play" else "Pause") {
+                ssPaused = !ssPaused
+                pb?.text = if (ssPaused) "Play" else "Pause"
+                if (ssPaused) { ssCancel(); try { mp?.pause() } catch (e: Exception) { } }
+                else { try { mp?.start() } catch (e: Exception) { }; ssSchedule(m, i, dir, top) }
+                reveal()
+            }
+            ctl.addView(btn("‹") { goPrev() }.apply { textSize = 22f }, lp(dp(52), dp(44), 0f, dp(3)))
+            ctl.addView(pb!!, lp(dp(84), dp(44), 0f, dp(3)))
+            ctl.addView(btn("›") { goNext() }.apply { textSize = 22f }, lp(dp(52), dp(44), 0f, dp(3)))
+            ctl.addView(btn("Stop", 0) { stopSs() }, lp(dp(72), dp(44), 0f, dp(3)))
+            tap = { reveal() }
+            stage.post { reveal() }
+            stage.tag = ctl   // added last so it sits on top
+        }
+
         if (isVid(f)) {
-            val vv = VideoView(this)
-            val mc = MediaController(this)
-            mc.setAnchorView(vv)
-            vv.setMediaController(mc)
-            vv.setOnPreparedListener { vv.start() }
-            vv.setOnErrorListener { _, _, _ -> toast("Can't play this video"); true }
-            vv.setVideoPath(f.path)
-            stage.addView(vv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
-            video = vv; mctl = mc
+            val zf = ZoomFrame()
+            val tex = TextureView(this)
+            zf.addView(tex, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            stage.addView(zf, FrameLayout.LayoutParams(-1, -1))
+
+            // Own simple controls (play/pause, seek, time), hidden during a slideshow
+            var drag = false
+            val time = tv("0:00", 12f, BONE)
+            val seek = SeekBar(this).apply {
+                progressTintList = ColorStateList.valueOf(BRASS)
+                thumbTintList = ColorStateList.valueOf(BRASS)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, user: Boolean) {
+                        if (user) { try { mp?.seekTo(p) } catch (e: Exception) { }; time.text = clock(p) }
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) { drag = true }
+                    override fun onStopTrackingTouch(sb: SeekBar?) { drag = false }
+                })
+            }
+            var pp: Button? = null
+            pp = btn("Pause") {
+                val p = mp
+                if (p != null) try {
+                    if (p.isPlaying) { p.pause(); pp?.text = "Play" } else { p.start(); pp?.text = "Pause" }
+                } catch (e: Exception) { }
+            }
+            val vc = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = shape(0xE6101A21.toInt(), dp(16), RIVET)
+                setPadding(dp(6), dp(4), dp(12), dp(4))
+            }
+            vc.addView(pp!!, lp(dp(76), dp(42)))
+            vc.addView(seek, lp(0, -2, 1f))
+            vc.addView(time, lp(-2, -2))
+            if (!ssOn) stage.addView(vc, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(10)) })
+            zf.onTap = {
+                if (ssOn) tap() else vc.visibility = if (vc.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+
+            tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    if (token != viewToken) return
+                    val p = MediaPlayer()
+                    mp = p
+                    try {
+                        val sf = Surface(st)
+                        vSurf = sf
+                        p.setSurface(sf)
+                        p.setDataSource(f.path)
+                        p.setOnVideoSizeChangedListener { _, vw, vh -> zf.setVideoSize(vw, vh) }
+                        p.setOnPreparedListener { pl ->
+                            if (token == viewToken) {
+                                zf.setVideoSize(pl.videoWidth, pl.videoHeight)
+                                seek.max = pl.duration
+                                if (!(ssOn && ssPaused)) pl.start()
+                            }
+                        }
+                        p.setOnCompletionListener {
+                            if (token == viewToken) {
+                                if (ssOn && !ssPaused && ssVideoFull) goNext() else pp?.text = "Play"
+                            }
+                        }
+                        p.setOnErrorListener { _, _, _ ->
+                            toast("Can't play this video")
+                            if (ssOn) root.postDelayed({ if (ssOn && token == viewToken) goNext() }, 1500)
+                            true
+                        }
+                        p.prepareAsync()
+                    } catch (e: Exception) { toast("Can't play this video") }
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { }
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) { }
+            }
+
+            val tick = object : Runnable {
+                override fun run() {
+                    if (token != viewToken) return
+                    val p = mp
+                    if (p != null) try {
+                        val pos = p.currentPosition
+                        if (!drag) seek.progress = pos
+                        time.text = clock(pos) + " / " + clock(p.duration)
+                    } catch (e: Exception) { }
+                    root.postDelayed(this, 400)
+                }
+            }
+            vTick = tick
+            root.postDelayed(tick, 400)
         } else {
             val iv = ZoomView()
+            iv.onTap = { if (ssOn) tap() }
             stage.addView(iv, FrameLayout.LayoutParams(-1, -1))
             thread {
                 val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -714,19 +994,32 @@ class MainActivity : Activity() {
                 var sm = 1
                 while (o.outWidth / sm > 2048 || o.outHeight / sm > 2048) sm *= 2
                 val bmp = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = sm })
-                runOnUiThread { if (token == viewToken) iv.setBitmap(bmp) }
+                runOnUiThread { if (token == viewToken && bmp != null) iv.setBitmap(bmp) }
             }
+        }
+        (stage.tag as? View)?.let {
+            stage.addView(it, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(16) })
         }
         val exit = btn("Exit fullscreen", 1) { setFull(false) }.apply { visibility = View.GONE }
         stage.addView(exit, FrameLayout.LayoutParams(-2, dp(40), Gravity.TOP or Gravity.END).apply { setMargins(dp(12), dp(12), dp(12), dp(12)) })
         root.addView(stage, lp(-1, 0, 1f))
+        if (ssOn) { stage.alpha = 0f; stage.animate().alpha(1f).setDuration(300).start() }
 
         val bar = LinearLayout(this)
-        bar.addView(btn("‹  Prev") { viewMedia(m, (i - 1 + m.size) % m.size, dir, top) }, lp(0, dp(52), 1f, dp(4)))
-        if (isVid(f)) bar.addView(btn("Fullscreen", 0) { setFull(true) }, lp(0, dp(52), 1.2f, dp(4)))
-        bar.addView(btn("Next  ›") { viewMedia(m, (i + 1) % m.size, dir, top) }, lp(0, dp(52), 1f, dp(4)))
+        bar.addView(btn("‹") { goPrev() }.apply { textSize = 22f }, lp(0, dp(52), 0.6f, dp(4)))
+        bar.addView(btn("Slideshow") {
+            slideshowDialog {
+                ssOn = true; ssPaused = false; keepOn(true)
+                setFull(true)
+                viewMedia(m, i, dir, top)
+            }
+        }, lp(0, dp(52), 1.3f, dp(4)))
+        if (isVid(f)) bar.addView(btn("Fullscreen", 0) { setFull(true) }, lp(0, dp(52), 1.3f, dp(4)))
+        bar.addView(btn("›") { goNext() }.apply { textSize = 22f }, lp(0, dp(52), 0.6f, dp(4)))
         root.addView(bar, lp(-1, -2).apply { topMargin = dp(8) })
         vHead = head; vBar = bar; vExit = exit
+        if (full) setFull(true)   // slideshow keeps the new screen fullscreen
+        ssSchedule(m, i, dir, top)
     }
 
     // ---------- Device browser ----------
