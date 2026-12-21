@@ -2,22 +2,35 @@ package com.example.vault
 
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.*
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.graphics.drawable.RippleDrawable
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.media.MediaPlayer
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
+import android.os.PowerManager
 import android.os.CancellationSignal
 import android.os.Environment
 import android.provider.Settings
@@ -85,7 +98,30 @@ class MainActivity : Activity() {
         showLock()
     }
 
-    override fun onStop() { super.onStop(); showLock() }
+    override fun onStop() { super.onStop(); detachForBackground(); showLock() }
+
+    // If "keep audio playing" is on and a video is playing, let the player outlive the screen:
+    // drop its picture, hand it to Bg (kept alive by AudioService), and the vault locks as normal.
+    private fun detachForBackground() {
+        val p = mp ?: return
+        if (!prefs.getBoolean("bg_audio", false)) return
+        try {
+            if (!p.isPlaying) return
+            p.setSurface(null)
+            p.setOnPreparedListener(null)
+            p.setOnVideoSizeChangedListener(null)
+            val c = applicationContext
+            p.setOnCompletionListener { Bg.finish(c) }
+            p.setOnErrorListener { _, _, _ -> Bg.finish(c); true }
+            Bg.mp = p
+            mp = null
+        } catch (e: Exception) { }
+    }
+
+    private fun bgServiceOn() {
+        try { startForegroundService(Intent(this, AudioService::class.java)) } catch (e: Exception) { }
+    }
+    private fun bgServiceOff() { if (Bg.mp == null) stopService(Intent(this, AudioService::class.java)) }
 
     // Rotation no longer recreates the activity (see manifest configChanges), so the app
     // stays unlocked. Only the lock screen needs a re-layout, keeping any digits typed.
@@ -666,6 +702,17 @@ class MainActivity : Activity() {
         head.addView(btn("Lock", 2) { showLock() }, lp(-2, dp(42)))
         root.addView(head, lp(-1, -2).apply { bottomMargin = dp(12) })
 
+        if (Bg.mp != null) {
+            val ban = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = shape(PLATE, dp(14), RIVET)
+                setPadding(dp(14), dp(4), dp(6), dp(4))
+            }
+            ban.addView(tv("Audio playing in background", 14f, BONE), lp(0, -2, 1f))
+            ban.addView(btn("Stop", 0) { Bg.finish(applicationContext); showVault(dir) }, lp(-2, dp(40)))
+            root.addView(ban, lp(-1, -2).apply { bottomMargin = dp(10) })
+        }
+
         val acts = LinearLayout(this)
         acts.addView(btn("Add files", 0) { startBrowse(dir) }, lp(0, dp(48), 1f, dp(4)))
         acts.addView(btn("New folder", 1) { ask("Folder name") { n -> File(dir, n).mkdirs(); showVault(dir) } }, lp(0, dp(48), 1f, dp(4)))
@@ -760,6 +807,7 @@ class MainActivity : Activity() {
         mp = null
         try { vSurf?.release() } catch (e: Exception) { }
         vSurf = null
+        bgServiceOff()
     }
 
     private fun leaveViewer() {
@@ -895,6 +943,7 @@ class MainActivity : Activity() {
         }
 
         if (isVid(f)) {
+            if (Bg.mp != null) Bg.finish(this)   // never two videos' audio at once
             val zf = ZoomFrame()
             val tex = TextureView(this)
             zf.addView(tex, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
@@ -940,6 +989,7 @@ class MainActivity : Activity() {
                     val p = MediaPlayer()
                     mp = p
                     try {
+                        p.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
                         val sf = Surface(st)
                         vSurf = sf
                         p.setSurface(sf)
@@ -949,12 +999,15 @@ class MainActivity : Activity() {
                             if (token == viewToken) {
                                 zf.setVideoSize(pl.videoWidth, pl.videoHeight)
                                 seek.max = pl.duration
-                                if (!(ssOn && ssPaused)) pl.start()
+                                if (!(ssOn && ssPaused)) {
+                                    pl.start()
+                                    if (prefs.getBoolean("bg_audio", false)) bgServiceOn()
+                                }
                             }
                         }
                         p.setOnCompletionListener {
                             if (token == viewToken) {
-                                if (ssOn && !ssPaused && ssVideoFull) goNext() else pp?.text = "Play"
+                                if (ssOn && !ssPaused && ssVideoFull) goNext() else { pp?.text = "Play"; bgServiceOff() }
                             }
                         }
                         p.setOnErrorListener { _, _, _ ->
@@ -1005,17 +1058,37 @@ class MainActivity : Activity() {
         root.addView(stage, lp(-1, 0, 1f))
         if (ssOn) { stage.alpha = 0f; stage.animate().alpha(1f).setDuration(300).start() }
 
-        val bar = LinearLayout(this)
-        bar.addView(btn("‹") { goPrev() }.apply { textSize = 22f }, lp(0, dp(52), 0.6f, dp(4)))
-        bar.addView(btn("Slideshow") {
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (isVid(f)) {
+            val bg = CheckBox(this).apply {
+                text = "Keep audio playing when I leave the app"
+                textSize = 13f
+                isChecked = prefs.getBoolean("bg_audio", false)
+                setTextColor(BONE); buttonTintList = ColorStateList.valueOf(BRASS)
+                setOnCheckedChangeListener { _, on ->
+                    prefs.edit().putBoolean("bg_audio", on).apply()
+                    if (on) {
+                        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+                        val playing = try { mp?.isPlaying == true } catch (e: Exception) { false }
+                        if (playing) bgServiceOn()
+                    } else bgServiceOff()
+                }
+            }
+            bar.addView(bg, lp(-1, -2).apply { bottomMargin = dp(4) })
+        }
+        val btns = LinearLayout(this)
+        bar.addView(btns, lp(-1, -2))
+        btns.addView(btn("‹") { goPrev() }.apply { textSize = 22f }, lp(0, dp(52), 0.6f, dp(4)))
+        btns.addView(btn("Slideshow") {
             slideshowDialog {
                 ssOn = true; ssPaused = false; keepOn(true)
                 setFull(true)
                 viewMedia(m, i, dir, top)
             }
         }, lp(0, dp(52), 1.3f, dp(4)))
-        if (isVid(f)) bar.addView(btn("Fullscreen", 0) { setFull(true) }, lp(0, dp(52), 1.3f, dp(4)))
-        bar.addView(btn("›") { goNext() }.apply { textSize = 22f }, lp(0, dp(52), 0.6f, dp(4)))
+        if (isVid(f)) btns.addView(btn("Fullscreen", 0) { setFull(true) }, lp(0, dp(52), 1.3f, dp(4)))
+        btns.addView(btn("›") { goNext() }.apply { textSize = 22f }, lp(0, dp(52), 0.6f, dp(4)))
         root.addView(bar, lp(-1, -2).apply { topMargin = dp(8) })
         vHead = head; vBar = bar; vExit = exit
         if (full) setFull(true)   // slideshow keeps the new screen fullscreen
@@ -1104,4 +1177,35 @@ class MainActivity : Activity() {
             runOnUiThread { toast(if (ok) "Done" else "Some items failed"); after() }
         }
     }
+}
+
+// Holds a video's player after the app is hidden, so only the sound carries on.
+private object Bg {
+    var mp: MediaPlayer? = null
+    fun release() { try { mp?.release() } catch (e: Exception) { }; mp = null }
+    fun finish(c: Context) { release(); c.stopService(Intent(c, AudioService::class.java)) }
+}
+
+// Foreground service whose only job is to keep the process (and the audio) alive in the background.
+// The notification is deliberately generic: no file name, hidden on the lock screen.
+class AudioService : Service() {
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+        if (i?.action == "stop") { stopSelf(); return START_NOT_STICKY }
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("bg", "Background audio", NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(this, 0, Intent(this, AudioService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "bg")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("Audio playing")
+            .setOngoing(true)
+            .setVisibility(Notification.VISIBILITY_SECRET)
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Stop", stop).build())
+            .build()
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() { Bg.release(); super.onDestroy() }
 }
