@@ -31,6 +31,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.CancellationSignal
 import android.os.Environment
 import android.provider.Settings
@@ -75,6 +76,7 @@ class MainActivity : Activity() {
     private var mp: MediaPlayer? = null
     private var vSurf: Surface? = null
     private var vTick: Runnable? = null
+    private var mctl: MediaController? = null
     // slideshow state
     private var ssOn = false
     private var ssPaused = false
@@ -197,33 +199,71 @@ class MainActivity : Activity() {
         return t
     }
 
+    // Number of files and total bytes under f
+    private fun stats(f: File): Pair<Int, Long> {
+        if (!f.isDirectory) return 1 to f.length()
+        var n = 0; var b = 0L
+        f.listFiles()?.forEach { val (x, y) = stats(it); n += x; b += y }
+        return n to b
+    }
+
+    // Copy in chunks so the progress bar moves smoothly, even for one huge video
+    private fun copyFile(s: File, t: File, p: Prog?): Boolean {
+        return try {
+            s.inputStream().use { i ->
+                t.outputStream().use { o ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        if (p?.cancelled == true) { t.delete(); return false }
+                        val r = i.read(buf)
+                        if (r < 0) break
+                        o.write(buf, 0, r)
+                        p?.step(s.name, r.toLong(), 0)
+                    }
+                }
+            }
+            p?.step(s.name, 0, 1)
+            true
+        } catch (e: Exception) { t.delete(); false }
+    }
+
     // Move s to d. Folders merge into an existing folder; files that clash get renamed. Nothing is overwritten.
-    private fun place(s: File, d: File): Boolean {
+    private fun place(s: File, d: File, p: Prog? = null): Boolean {
+        if (p?.cancelled == true) return false
         if (s.isDirectory) {
-            if (!d.exists() && s.renameTo(d)) return true
+            if (!d.exists()) {
+                val st = if (p != null) stats(s) else null
+                if (s.renameTo(d)) { if (st != null) p?.step(d.name, st.second, st.first); return true }
+            }
             d.mkdirs()
             var ok = true
-            s.listFiles()?.forEach { if (!place(it, File(d, it.name))) ok = false }
+            s.listFiles()?.forEach { if (!place(it, File(d, it.name), p)) ok = false }
             if (ok) s.delete()
             return ok
         }
         val t = if (d.exists()) fresh(d.parentFile!!, d.name) else d
         t.parentFile?.mkdirs()
-        if (s.renameTo(t)) return true
-        return try { s.copyTo(t); s.delete(); true } catch (e: Exception) { t.delete(); false }
+        val sz = s.length()
+        if (s.renameTo(t)) { p?.step(t.name, sz, 1); return true }
+        if (!copyFile(s, t, p)) return false
+        s.delete()
+        return true
     }
 
     // Copy a file or whole folder tree, keeping the folder structure. Never overwrites.
-    private fun copyTree(s: File, d: File, done: MutableList<String>): Boolean {
+    private fun copyTree(s: File, d: File, done: MutableList<String>, p: Prog? = null): Boolean {
+        if (p?.cancelled == true) return false
         if (s.isDirectory) {
             d.mkdirs()
             var ok = true
-            s.listFiles()?.forEach { if (!copyTree(it, File(d, it.name), done)) ok = false }
+            s.listFiles()?.forEach { if (!copyTree(it, File(d, it.name), done, p)) ok = false }
             return ok
         }
         val t = fresh(d.parentFile!!, d.name)
         t.parentFile?.mkdirs()
-        return try { s.copyTo(t); done.add(t.path); true } catch (e: Exception) { t.delete(); false }
+        if (!copyFile(s, t, p)) return false
+        done.add(t.path)
+        return true
     }
 
     // Where a vault item goes back to (works for files inside hidden folders too)
@@ -251,12 +291,13 @@ class MainActivity : Activity() {
     }
     private fun sorted(d: File) = d.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) ?: emptyList()
 
-    private fun show(b: AlertDialog.Builder) {
+    private fun show(b: AlertDialog.Builder): AlertDialog {
         val d = b.create()
         d.window?.setBackgroundDrawable(shape(PLATE, dp(22), RIVET))
         d.show()
         d.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(BRASS)
         d.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(DIM)
+        return d
     }
 
     private fun ask(title: String, init: String = "", pw: Boolean = false, cb: (String) -> Unit) {
@@ -398,6 +439,66 @@ class MainActivity : Activity() {
             sd.onTouchEvent(e)
             if (!sd.isInProgress) gd.onTouchEvent(e)
             return true
+        }
+    }
+
+    // Progress window for long jobs: file count, percentage, bytes and an estimated time left.
+    // step() may be called from the worker thread.
+    private inner class Prog(title: String) {
+        @Volatile var cancelled = false
+        private var totalFiles = 0
+        private var totalBytes = 0L
+        private var files = 0
+        private var bytes = 0L
+        private var t0 = 0L
+        private var lastUi = 0L
+        private val bar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            progressTintList = ColorStateList.valueOf(BRASS)
+            indeterminateTintList = ColorStateList.valueOf(BRASS)
+        }
+        private val l1 = tv("Counting files…", 16f, BONE, true)
+        private val l2 = tv("", 13f, DIM)
+        private val l3 = tv("", 12f, DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }
+        private val dlg: AlertDialog
+
+        init {
+            val box = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(10), dp(22), 0) }
+            box.addView(l1)
+            box.addView(bar, lp(-1, -2).apply { topMargin = dp(10); bottomMargin = dp(10) })
+            box.addView(l2)
+            box.addView(l3, lp(-1, -2).apply { topMargin = dp(4) })
+            dlg = show(AlertDialog.Builder(this@MainActivity).setTitle(title).setView(box).setCancelable(false)
+                .setNegativeButton("Cancel") { _, _ -> cancelled = true })
+        }
+
+        fun begin(f: Int, b: Long) {
+            totalFiles = f; totalBytes = b; t0 = SystemClock.elapsedRealtime()
+            runOnUiThread { bar.isIndeterminate = false; bar.max = 1000; render("", 0, 0L) }
+        }
+
+        fun step(name: String, size: Long, n: Int) {
+            files += n; bytes += size
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUi < 150) return
+            lastUi = now
+            val a = files; val b = bytes
+            runOnUiThread { render(name, a, b) }
+        }
+
+        fun end() { runOnUiThread { try { dlg.dismiss() } catch (e: Exception) { } } }
+
+        private fun left(sec: Double): String =
+            if (sec < 60) "${maxOf(1, sec.toInt())} sec" else "${Math.ceil(sec / 60).toInt()} min"
+
+        private fun render(name: String, f: Int, b: Long) {
+            val frac = (if (totalBytes > 0) b.toDouble() / totalBytes else if (totalFiles > 0) f.toDouble() / totalFiles else 0.0).coerceIn(0.0, 1.0)
+            bar.progress = (frac * 1000).toInt()
+            l1.text = "${minOf(f, totalFiles)} of $totalFiles files · ${(frac * 100).toInt()}%"
+            val el = (SystemClock.elapsedRealtime() - t0) / 1000.0
+            val eta = if (el >= 2 && frac > 0.02) " · about ${left(el * (1 - frac) / frac)} left" else " · estimating time…"
+            l2.text = Formatter.formatShortFileSize(this@MainActivity, b) + " of " + Formatter.formatShortFileSize(this@MainActivity, totalBytes) + eta
+            l3.text = name
         }
     }
 
@@ -657,13 +758,36 @@ class MainActivity : Activity() {
         show(AlertDialog.Builder(this).setTitle("Export everything here?")
             .setMessage("Copies all files into $shown and keeps your folder structure. The vault keeps its own copies.")
             .setPositiveButton("Export") { _, _ ->
-                toast("Exporting, please wait…")
+                val p = Prog("Exporting")
                 thread {
+                    val items = sorted(dir)
+                    var nf = 0; var nb = 0L
+                    items.forEach { val (a, b) = stats(it); nf += a; nb += b }
+                    p.begin(nf, nb)
                     val done = ArrayList<String>()
                     var ok = true
-                    sorted(dir).forEach { if (!copyTree(it, File(out, it.name), done)) ok = false }
+                    items.forEach { if (!copyTree(it, File(out, it.name), done, p)) ok = false }
                     if (done.isNotEmpty()) MediaScannerConnection.scanFile(this, done.toTypedArray(), null, null)
-                    runOnUiThread { toast(if (ok) "Exported ${done.size} files" else "Some files failed") }
+                    p.end()
+                    runOnUiThread { toast(if (p.cancelled) "Cancelled after ${done.size} files" else if (ok) "Exported ${done.size} files" else "Some files failed") }
+                }
+            }.setNegativeButton("Cancel", null))
+    }
+
+    // Push everything in this folder back to where it came from
+    private fun restoreAll(dir: File) {
+        val items = sorted(dir)
+        if (items.isEmpty()) { toast("Nothing to restore"); return }
+        show(AlertDialog.Builder(this).setTitle("Restore everything here?")
+            .setMessage("Moves all ${items.size} items in this folder back to where they came from, and takes them out of the vault.")
+            .setPositiveButton("Restore") { _, _ ->
+                val jobs = items.map { it to origin(it) }
+                moveAll(jobs, "Restoring") {
+                    jobs.forEach { (f, _) -> if (!f.exists()) clearKeys(f) }
+                    if (dir != vaultDir && dir.list().isNullOrEmpty()) {
+                        clearKeys(dir); dir.delete()
+                        showVault(dir.parentFile!!)
+                    } else showVault(dir)
                 }
             }.setNegativeButton("Cancel", null))
     }
@@ -719,6 +843,7 @@ class MainActivity : Activity() {
         root.addView(acts, lp(-1, -2))
         val acts2 = LinearLayout(this)
         acts2.addView(btn("Export all", 1) { exportAll(dir) }, lp(0, dp(44), 1f, dp(4)))
+        acts2.addView(btn("Restore all", 1) { restoreAll(dir) }, lp(0, dp(44), 1f, dp(4)))
         if (top) acts2.addView(btn("Change PIN", 1) {
             ask("New PIN, 4 digits or more", "", true) { p ->
                 if (p.length < 4) toast("Min 4 digits") else {
@@ -770,17 +895,23 @@ class MainActivity : Activity() {
                     0 -> {
                         val t = origin(f)
                         clearKeys(f)
-                        moveAll(listOf(f to t)) {
+                        moveAll(listOf(f to t), "Restoring") {
                             toast("Restored to " + (t.parent ?: "").removePrefix("$base/"))
                             showVault(dir)
                         }
                     }
-                    1 -> thread {
-                        val out = File("$base/Download/Exported").apply { mkdirs() }
-                        val done = ArrayList<String>()
-                        val ok = copyTree(f, File(out, f.name), done)
-                        if (done.isNotEmpty()) MediaScannerConnection.scanFile(this, done.toTypedArray(), null, null)
-                        runOnUiThread { toast(if (ok) "Exported" else "Failed") }
+                    1 -> {
+                        val p = Prog("Exporting")
+                        thread {
+                            val out = File("$base/Download/Exported").apply { mkdirs() }
+                            val (nf, nb) = stats(f)
+                            p.begin(nf, nb)
+                            val done = ArrayList<String>()
+                            val ok = copyTree(f, File(out, f.name), done, p)
+                            if (done.isNotEmpty()) MediaScannerConnection.scanFile(this, done.toTypedArray(), null, null)
+                            p.end()
+                            runOnUiThread { toast(if (p.cancelled) "Cancelled" else if (ok) "Exported" else "Failed") }
+                        }
                     }
                     2 -> ask("New name", f.name) { n ->
                         val d = File(dir, n)
@@ -801,6 +932,8 @@ class MainActivity : Activity() {
 
     // ---------- Media viewer (images + videos, prev/next, fullscreen, zoom, slideshow) ----------
     private fun stopMedia() {
+        try { mctl?.hide() } catch (e: Exception) { }
+        mctl = null
         vTick?.let { root.removeCallbacks(it) }
         vTick = null
         try { mp?.release() } catch (e: Exception) { }
@@ -949,39 +1082,42 @@ class MainActivity : Activity() {
             zf.addView(tex, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             stage.addView(zf, FrameLayout.LayoutParams(-1, -1))
 
-            // Own simple controls (play/pause, seek, time), hidden during a slideshow
-            var drag = false
-            val time = tv("0:00", 12f, BONE)
-            val seek = SeekBar(this).apply {
-                progressTintList = ColorStateList.valueOf(BRASS)
-                thumbTintList = ColorStateList.valueOf(BRASS)
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(sb: SeekBar?, p: Int, user: Boolean) {
-                        if (user) { try { mp?.seekTo(p) } catch (e: Exception) { }; time.text = clock(p) }
-                    }
-                    override fun onStartTrackingTouch(sb: SeekBar?) { drag = true }
-                    override fun onStopTrackingTouch(sb: SeekBar?) { drag = false }
-                })
-            }
-            var pp: Button? = null
-            pp = btn("Pause") {
-                val p = mp
-                if (p != null) try {
-                    if (p.isPlaying) { p.pause(); pp?.text = "Play" } else { p.start(); pp?.text = "Pause" }
-                } catch (e: Exception) { }
-            }
-            val vc = LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                background = shape(0xE6101A21.toInt(), dp(16), RIVET)
-                setPadding(dp(6), dp(4), dp(12), dp(4))
-            }
-            vc.addView(pp!!, lp(dp(76), dp(42)))
-            vc.addView(seek, lp(0, -2, 1f))
-            vc.addView(time, lp(-2, -2))
-            if (!ssOn) stage.addView(vc, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(10)) })
+            // The standard Android playback bar (play/pause, slider, time), hidden during a slideshow
+            val ctrl = MediaController(this)
+            mctl = ctrl
+            ctrl.setMediaPlayer(object : MediaController.MediaPlayerControl {
+                override fun start() { try { mp?.start() } catch (e: Exception) { } }
+                override fun pause() { try { mp?.pause() } catch (e: Exception) { } }
+                override fun getDuration(): Int = try { mp?.duration ?: 0 } catch (e: Exception) { 0 }
+                override fun getCurrentPosition(): Int = try { mp?.currentPosition ?: 0 } catch (e: Exception) { 0 }
+                override fun seekTo(pos: Int) { try { mp?.seekTo(pos) } catch (e: Exception) { } }
+                override fun isPlaying(): Boolean = try { mp?.isPlaying == true } catch (e: Exception) { false }
+                override fun getBufferPercentage(): Int = 100
+                override fun canPause() = true
+                override fun canSeekBackward() = true
+                override fun canSeekForward() = true
+                override fun getAudioSessionId(): Int = try { mp?.audioSessionId ?: 0 } catch (e: Exception) { 0 }
+            })
+            ctrl.setAnchorView(zf)
             zf.onTap = {
-                if (ssOn) tap() else vc.visibility = if (vc.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                if (ssOn) tap() else if (ctrl.isShowing) ctrl.hide() else ctrl.show(3000)
             }
+
+            // Loop toggle (top left): filled brass when on. Remembered between videos; ignored during a slideshow.
+            var lb: Button? = null
+            fun paintLoop() {
+                val on = prefs.getBoolean("loop_vid", false)
+                lb?.setTextColor(if (on) BG else BONE)
+                lb?.background = press(if (on) shape(BRASS, dp(14)) else shape(PLATE, dp(14), RIVET))
+            }
+            lb = btn("Loop") {
+                val on = !prefs.getBoolean("loop_vid", false)
+                prefs.edit().putBoolean("loop_vid", on).apply()
+                try { mp?.isLooping = on && !ssOn } catch (e: Exception) { }
+                paintLoop()
+            }
+            paintLoop()
+            if (!ssOn) stage.addView(lb!!, FrameLayout.LayoutParams(dp(64), dp(40), Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(12), 0, 0) })
 
             tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
@@ -994,20 +1130,21 @@ class MainActivity : Activity() {
                         vSurf = sf
                         p.setSurface(sf)
                         p.setDataSource(f.path)
+                        p.isLooping = !ssOn && prefs.getBoolean("loop_vid", false)
                         p.setOnVideoSizeChangedListener { _, vw, vh -> zf.setVideoSize(vw, vh) }
                         p.setOnPreparedListener { pl ->
                             if (token == viewToken) {
                                 zf.setVideoSize(pl.videoWidth, pl.videoHeight)
-                                seek.max = pl.duration
                                 if (!(ssOn && ssPaused)) {
                                     pl.start()
                                     if (prefs.getBoolean("bg_audio", false)) bgServiceOn()
                                 }
+                                if (!ssOn) zf.post { ctrl.show(3000) }
                             }
                         }
                         p.setOnCompletionListener {
                             if (token == viewToken) {
-                                if (ssOn && !ssPaused && ssVideoFull) goNext() else { pp?.text = "Play"; bgServiceOff() }
+                                if (ssOn && !ssPaused && ssVideoFull) goNext() else bgServiceOff()
                             }
                         }
                         p.setOnErrorListener { _, _, _ ->
@@ -1022,21 +1159,6 @@ class MainActivity : Activity() {
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture) = true
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) { }
             }
-
-            val tick = object : Runnable {
-                override fun run() {
-                    if (token != viewToken) return
-                    val p = mp
-                    if (p != null) try {
-                        val pos = p.currentPosition
-                        if (!drag) seek.progress = pos
-                        time.text = clock(pos) + " / " + clock(p.duration)
-                    } catch (e: Exception) { }
-                    root.postDelayed(this, 400)
-                }
-            }
-            vTick = tick
-            root.postDelayed(tick, 400)
         } else {
             val iv = ZoomView()
             iv.onTap = { if (ssOn) tap() }
@@ -1102,55 +1224,105 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
+        pickSel.clear()
         browse(File(base), dest)
     }
 
+    // Ticked items (full paths). Kept while you move between folders so you can pick from several places.
+    private val pickSel = HashSet<String>()
+
     private fun browse(dir: File, dest: File) {
         leaveViewer()
-        onBack = { showVault(dest) }
+        val atBase = dir.path == base
+        val leave = { if (atBase) { pickSel.clear(); showVault(dest) } else browse(dir.parentFile!!, dest) }
+        onBack = leave
         root.removeAllViews()
         root.gravity = Gravity.TOP
-        val atBase = dir.path == base
-        val entries = ArrayList<File>()
-        val labels = ArrayList<String>()
-        if (!atBase) { entries.add(dir.parentFile!!); labels.add("↑  Up one level") }
-        sorted(dir).forEach { entries.add(it); labels.add((if (it.isDirectory) "▸  " else "") + it.name) }
+        val entries = sorted(dir)
+        val tint = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(BRASS, DIM))
+
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        head.addView(btn("←") { leave() }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(tv("Pick what to hide", 20f, BONE, true))
+        titles.addView(tv(dir.path, 12f, DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START })
+        head.addView(titles, lp(0, -2, 1f))
+        root.addView(head, lp(-1, -2).apply { bottomMargin = dp(10) })
+
         val lv = ListView(this)
-        lv.choiceMode = ListView.CHOICE_MODE_MULTIPLE
-        lv.divider = ColorDrawable(RIVET); lv.dividerHeight = 1
-        lv.adapter = object : ArrayAdapter<String>(this@MainActivity, android.R.layout.simple_list_item_multiple_choice, labels) {
-            override fun getView(i: Int, cv: View?, p: ViewGroup): View {
-                val v = super.getView(i, cv, p) as CheckedTextView
-                v.setTextColor(if (entries[i].isDirectory) BRASS else BONE)
-                v.checkMarkTintList = ColorStateList.valueOf(BRASS)
-                return v
+        lv.divider = null; lv.dividerHeight = dp(6)
+        lv.selector = ColorDrawable(Color.TRANSPARENT)
+
+        var hideBtn: Button? = null
+        var allBtn: Button? = null
+        fun refresh() {
+            val n = pickSel.size
+            hideBtn?.text = if (n == 0) "Hide ticked" else "Hide $n ticked"
+            allBtn?.text = if (entries.isNotEmpty() && entries.all { pickSel.contains(it.path) }) "Clear all" else "Select all"
+        }
+
+        lv.adapter = object : BaseAdapter() {
+            override fun getCount() = entries.size
+            override fun getItem(i: Int) = entries[i]
+            override fun getItemId(i: Int) = i.toLong()
+            override fun getView(i: Int, cv: View?, p: ViewGroup?): View {
+                val f = entries[i]
+                val row = LinearLayout(this@MainActivity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(4), dp(14), dp(4))
+                    background = shape(PLATE, dp(14))
+                }
+                // The box only ticks. Tapping anywhere else on the row opens a folder.
+                val cb = CheckBox(this@MainActivity).apply {
+                    buttonTintList = tint
+                    isChecked = pickSel.contains(f.path)
+                    setOnClickListener {
+                        if (isChecked) pickSel.add(f.path) else pickSel.remove(f.path)
+                        refresh()
+                    }
+                }
+                row.addView(cb, lp(dp(52), dp(48)))
+                row.addView(Glyph(if (f.isDirectory) 0 else if (isImg(f)) 1 else if (isVid(f)) 3 else 2), lp(dp(30), dp(30)).apply { rightMargin = dp(12) })
+                val t = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                t.addView(tv(f.name, 15f, if (f.isDirectory) BRASS else BONE).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+                t.addView(tv(if (f.isDirectory) "Folder" else Formatter.formatShortFileSize(this@MainActivity, f.length()), 12f, DIM))
+                row.addView(t, lp(0, -2, 1f))
+                if (f.isDirectory) row.addView(tv("›", 22f, DIM))
+                return row
             }
         }
-        lv.setOnItemClickListener { _, _, i, _ -> if (entries[i].isDirectory) browse(entries[i], dest) }
+        lv.setOnItemClickListener { _, _, i, _ ->
+            val f = entries[i]
+            if (f.isDirectory) browse(f, dest)
+            else {
+                // tapping a file's row ticks it too
+                if (!pickSel.add(f.path)) pickSel.remove(f.path)
+                lv.invalidateViews(); refresh()
+            }
+        }
 
-        root.addView(tv("Pick what to hide", 22f, BONE, true))
-        root.addView(tv(dir.path, 13f, DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START },
-            lp(-1, -2).apply { bottomMargin = dp(10) })
         val r1 = LinearLayout(this)
-        r1.addView(btn("Hide ticked files", 0) {
-            val sel = lv.checkedItemPositions
-            val srcs = entries.indices.filter { sel[it] && !entries[it].isDirectory }.map { entries[it] }
-            if (srcs.isEmpty()) toast("Tick some files first") else hideItems(srcs, dest)
-        }, lp(0, dp(48), 1.5f, dp(4)))
-        r1.addView(btn("Cancel", 1) { showVault(dest) }, lp(0, dp(48), 1f, dp(4)))
+        hideBtn = btn("Hide ticked", 0) {
+            val picked = pickSel.map { File(it) }.filter { it.exists() }
+            // if a folder and something inside it are both ticked, only the folder is moved
+            val tops = picked.filter { f -> picked.none { o -> o != f && f.path.startsWith(o.path + "/") } }
+            if (tops.isEmpty()) toast("Tick some files or folders first") else { pickSel.clear(); hideItems(tops, dest) }
+        }
+        r1.addView(hideBtn, lp(0, dp(48), 1.5f, dp(4)))
+        r1.addView(btn("Cancel", 1) { pickSel.clear(); showVault(dest) }, lp(0, dp(48), 1f, dp(4)))
         root.addView(r1, lp(-1, -2))
         val r2 = LinearLayout(this)
-        var all = false
-        var sa: Button? = null
-        sa = btn("Select all", 1) {
-            all = !all
-            entries.indices.forEach { if (!entries[it].isDirectory) lv.setItemChecked(it, all) }
-            sa?.text = if (all) "Clear" else "Select all"
+        allBtn = btn("Select all", 1) {
+            val allOn = entries.isNotEmpty() && entries.all { pickSel.contains(it.path) }
+            entries.forEach { if (allOn) pickSel.remove(it.path) else pickSel.add(it.path) }
+            lv.invalidateViews(); refresh()
         }
-        r2.addView(sa, lp(0, dp(48), 1f, dp(4)))
-        if (!atBase) r2.addView(btn("Hide this folder", 1) { hideItems(listOf(dir), dest) }, lp(0, dp(48), 1f, dp(4)))
+        r2.addView(allBtn, lp(0, dp(48), 1f, dp(4)))
+        if (!atBase) r2.addView(btn("Hide this folder", 1) { pickSel.clear(); hideItems(listOf(dir), dest) }, lp(0, dp(48), 1f, dp(4)))
         root.addView(r2, lp(-1, -2))
-        root.addView(lv, lp(-1, 0, 1f).apply { topMargin = dp(6) })
+        if (entries.isEmpty()) root.addView(tv("This folder is empty.", 15f, DIM).apply { gravity = Gravity.CENTER; setPadding(0, dp(40), 0, 0) }, lp(-1, -2))
+        else root.addView(lv, lp(-1, 0, 1f).apply { topMargin = dp(8) })
+        refresh()
     }
 
     private fun hideItems(srcs: List<File>, dest: File) {
@@ -1162,19 +1334,24 @@ class MainActivity : Activity() {
             f to d
         }
         ed.apply()
-        moveAll(jobs) { showVault(dest) }
+        moveAll(jobs, "Hiding") { showVault(dest) }
     }
 
-    private fun moveAll(jobs: List<Pair<File, File>>, after: () -> Unit) {
-        toast("Moving, please wait…")
+    private fun moveAll(jobs: List<Pair<File, File>>, title: String = "Moving", after: () -> Unit) {
+        val p = Prog(title)
         thread {
+            var nf = 0; var nb = 0L
+            jobs.forEach { val (a, b) = stats(it.first); nf += a; nb += b }
+            p.begin(nf, nb)
             var ok = true
             for ((f, d) in jobs) {
-                try { if (!place(f, d)) ok = false } catch (e: Exception) { ok = false }
+                if (p.cancelled) break
+                try { if (!place(f, d, p)) ok = false } catch (e: Exception) { ok = false }
             }
             val paths = jobs.flatMap { listOf(it.first.path, it.second.path) }.filter { it.startsWith(base) }
             if (paths.isNotEmpty()) MediaScannerConnection.scanFile(this, paths.toTypedArray(), null, null)
-            runOnUiThread { toast(if (ok) "Done" else "Some items failed"); after() }
+            p.end()
+            runOnUiThread { toast(if (p.cancelled) "Cancelled" else if (ok) "Done" else "Some items failed"); after() }
         }
     }
 }
