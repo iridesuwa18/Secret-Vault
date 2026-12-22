@@ -77,6 +77,7 @@ class MainActivity : Activity() {
     private var vSurf: Surface? = null
     private var vTick: Runnable? = null
     private var mctl: MediaController? = null
+    private var quickTick: Runnable? = null
     // slideshow state
     private var ssOn = false
     private var ssPaused = false
@@ -188,6 +189,7 @@ class MainActivity : Activity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
     private fun rel(f: File) = f.relativeTo(vaultDir).path
     private fun isImg(f: File) = f.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+    private fun isAud(f: File) = f.extension.lowercase() in listOf("mp3", "m4a", "aac", "wav", "ogg", "oga", "flac", "opus", "amr", "mka")
     private fun isVid(f: File) = f.extension.lowercase() in listOf("mp4", "m4v", "mkv", "webm", "3gp", "mov", "avi")
     // A name that doesn't exist yet: "a.jpg" -> "a (1).jpg"
     private fun fresh(dir: File, name: String): File {
@@ -783,7 +785,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Restore") { _, _ ->
                 val jobs = items.map { it to origin(it) }
                 moveAll(jobs, "Restoring") {
-                    jobs.forEach { (f, _) -> if (!f.exists()) clearKeys(f) }
+                    jobs.forEach { (f, _) -> if (!f.exists()) { quickRetarget(rel(f), null); clearKeys(f) } }
                     if (dir != vaultDir && dir.list().isNullOrEmpty()) {
                         clearKeys(dir); dir.delete()
                         showVault(dir.parentFile!!)
@@ -832,14 +834,18 @@ class MainActivity : Activity() {
                 background = shape(PLATE, dp(14), RIVET)
                 setPadding(dp(14), dp(4), dp(6), dp(4))
             }
-            ban.addView(tv("Audio playing in background", 14f, BONE), lp(0, -2, 1f))
-            ban.addView(btn("Stop", 0) { Bg.finish(applicationContext); showVault(dir) }, lp(-2, dp(40)))
+            ban.addView(tv(if (Bg.queue.isNotEmpty()) "Playing: ${Bg.title}" else "Audio playing in background", 14f, BONE).apply {
+                maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            }, lp(0, -2, 1f))
+            if (Bg.queue.isNotEmpty()) ban.addView(btn("Player", 1) { showQuick() }.apply { minWidth = 0; minimumWidth = 0 }, lp(-2, dp(40)).apply { rightMargin = dp(4) })
+            ban.addView(btn("Stop", 0) { Bg.finish(applicationContext); showVault(dir) }.apply { minWidth = 0; minimumWidth = 0 }, lp(-2, dp(40)))
             root.addView(ban, lp(-1, -2).apply { bottomMargin = dp(10) })
         }
 
         val acts = LinearLayout(this)
-        acts.addView(btn("Add files", 0) { startBrowse(dir) }, lp(0, dp(48), 1f, dp(4)))
-        acts.addView(btn("New folder", 1) { ask("Folder name") { n -> File(dir, n).mkdirs(); showVault(dir) } }, lp(0, dp(48), 1f, dp(4)))
+        acts.addView(btn("Add files", 0) { startBrowse(dir) }.apply { minWidth = 0; minimumWidth = 0 }, lp(0, dp(48), 1.1f, dp(4)))
+        acts.addView(btn("New folder", 1) { ask("Folder name") { n -> File(dir, n).mkdirs(); showVault(dir) } }.apply { minWidth = 0; minimumWidth = 0 }, lp(0, dp(48), 1.1f, dp(4)))
+        acts.addView(btn("Quick", 1) { showQuick() }.apply { minWidth = 0; minimumWidth = 0 }, lp(0, dp(48), 0.8f, dp(4)))
         root.addView(acts, lp(-1, -2))
         val acts2 = LinearLayout(this)
         acts2.addView(btn("Export all", 1) { exportAll(dir) }, lp(0, dp(44), 1f, dp(4)))
@@ -890,12 +896,24 @@ class MainActivity : Activity() {
 
     private fun options(f: File, dir: File) {
         show(AlertDialog.Builder(this).setTitle(f.name)
-            .setItems(arrayOf("Restore to original place", "Export copy to Download/Exported", "Rename", "Delete")) { _, w ->
+            .setItems(if (!f.isDirectory && (isVid(f) || isAud(f)))
+                arrayOf("Restore to original place", "Export copy to Download/Exported", "Rename", "Delete", "Add to Quick folder (audio shortcut)")
+            else arrayOf("Restore to original place", "Export copy to Download/Exported", "Rename", "Delete")) { _, w ->
                 when (w) {
+                    4 -> {
+                        val a = rel(f)
+                        if (quickLoad().any { it.p == a }) toast("Already in the Quick folder")
+                        else ask("Name for this shortcut", f.nameWithoutExtension) { n ->
+                            val l = quickLoad(); l.add(QLink(a, n)); quickSave(l)
+                            toast("Added to Quick folder")
+                        }
+                    }
                     0 -> {
                         val t = origin(f)
+                        val a = rel(f)
                         clearKeys(f)
                         moveAll(listOf(f to t), "Restoring") {
+                            if (!f.exists()) quickRetarget(a, null)
                             toast("Restored to " + (t.parent ?: "").removePrefix("$base/"))
                             showVault(dir)
                         }
@@ -917,17 +935,180 @@ class MainActivity : Activity() {
                         val d = File(dir, n)
                         if (d.exists()) toast("That name is already taken") else {
                             val a = rel(f); val b = rel(d)
-                            if (f.renameTo(d)) rekey(a, b) else toast("Rename failed")
+                            if (f.renameTo(d)) { rekey(a, b); quickRetarget(a, b) } else toast("Rename failed")
                         }
                         showVault(dir)
                     }
                     3 -> show(AlertDialog.Builder(this).setTitle("Delete ${f.name} permanently?")
                         .setPositiveButton("Delete") { _, _ ->
+                            quickRetarget(rel(f), null)
                             clearKeys(f)
                             thread { f.deleteRecursively(); runOnUiThread { showVault(dir) } }
                         }.setNegativeButton("Cancel", null))
                 }
             })
+    }
+
+    // ---------- Quick folder: named shortcuts to vault files that play their audio only ----------
+    private class QLink(var p: String, var n: String)
+
+    private fun quickLoad(): MutableList<QLink> {
+        val out = ArrayList<QLink>()
+        try {
+            val a = org.json.JSONArray(prefs.getString("q", "[]"))
+            for (i in 0 until a.length()) { val o = a.getJSONObject(i); out.add(QLink(o.getString("p"), o.getString("n"))) }
+        } catch (e: Exception) { }
+        return out
+    }
+    private fun quickSave(l: List<QLink>) {
+        val a = org.json.JSONArray()
+        l.forEach { a.put(org.json.JSONObject().put("p", it.p).put("n", it.n)) }
+        prefs.edit().putString("q", a.toString()).commit()
+    }
+    // Keep shortcuts pointing at the right file when a vault item is renamed (b = new path) or leaves the vault (b = null)
+    private fun quickRetarget(a: String, b: String?) {
+        val out = ArrayList<QLink>()
+        for (q in quickLoad()) {
+            if (q.p == a || q.p.startsWith("$a/")) { if (b != null) { q.p = b + q.p.removePrefix(a); out.add(q) } }
+            else out.add(q)
+        }
+        quickSave(out)
+    }
+
+    private fun showQuick() {
+        leaveViewer()
+        lockShown = false
+        root.setPadding(dp(18), dp(28), dp(18), dp(18))
+        root.removeAllViews()
+        root.gravity = Gravity.TOP
+        onBack = { showVault() }
+        val links = quickLoad()
+
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        head.addView(btn("←") { showVault() }, lp(dp(46), dp(46)).apply { rightMargin = dp(12) })
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(tv("Quick folder", 24f, BONE, true))
+        titles.addView(tv(if (links.size == 1) "1 shortcut · plays audio only" else "${links.size} shortcuts · plays audio only", 13f, DIM))
+        head.addView(titles, lp(0, -2, 1f))
+        head.addView(btn("Lock", 2) { showLock() }, lp(-2, dp(42)))
+        root.addView(head, lp(-1, -2).apply { bottomMargin = dp(12) })
+
+        // Mini player (shown while something from here is playing)
+        val mTitle = tv("", 15f, BONE, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val mTime = tv("", 12f, DIM)
+        val mBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000; progressTintList = ColorStateList.valueOf(BRASS)
+        }
+        var mPlay: Button? = null
+        val mini = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = shape(PLATE, dp(16), RIVET)
+            setPadding(dp(14), dp(8), dp(14), dp(10))
+            visibility = View.GONE
+        }
+        var adp: BaseAdapter? = null
+        fun updateMini() {
+            val p = Bg.mp
+            if (p == null || Bg.queue.isEmpty()) { mini.visibility = View.GONE; return }
+            mini.visibility = View.VISIBLE
+            mTitle.text = Bg.title
+            try {
+                mPlay?.text = if (p.isPlaying) "Pause" else "Play"
+                val d = p.duration; val c = p.currentPosition
+                mBar.progress = if (d > 0) (c * 1000L / d).toInt() else 0
+                mTime.text = clock(c) + " / " + clock(d)
+            } catch (e: Exception) { }
+        }
+        fun seekBy(ms: Int) {
+            try { Bg.mp?.let { it.seekTo((it.currentPosition + ms).coerceIn(0, maxOf(0, it.duration))) } } catch (e: Exception) { }
+            updateMini()
+        }
+        mPlay = btn("Pause", 0) {
+            try { Bg.mp?.let { if (it.isPlaying) it.pause() else it.start() } } catch (e: Exception) { }
+            updateMini()
+        }
+        val mRow = LinearLayout(this)
+        mRow.addView(btn("−15s") { seekBy(-15000) }, lp(0, dp(44), 1f, dp(3)))
+        mRow.addView(mPlay, lp(0, dp(44), 1.3f, dp(3)))
+        mRow.addView(btn("+15s") { seekBy(15000) }, lp(0, dp(44), 1f, dp(3)))
+        mRow.addView(btn("Stop") { Bg.finish(applicationContext) }, lp(0, dp(44), 1f, dp(3)))
+        mini.addView(mTitle)
+        mini.addView(mBar, lp(-1, dp(8)).apply { topMargin = dp(4) })
+        mini.addView(mTime)
+        mini.addView(mRow, lp(-1, -2).apply { topMargin = dp(4) })
+
+        fun playAt(k: Int) {
+            val f = File(vaultDir, links[k].p)
+            if (!f.exists()) { toast("That file is missing. Remove the shortcut."); return }
+            if (Bg.mp != null && Bg.queue.getOrNull(Bg.idx)?.first == f) {
+                try { Bg.mp?.let { if (it.isPlaying) it.pause() else it.start() } } catch (e: Exception) { }
+                updateMini(); adp?.notifyDataSetChanged(); return
+            }
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
+            // play from here to the end of the list, skipping missing files
+            val q = links.map { File(vaultDir, it.p) to it.n }.filter { it.first.exists() }
+            Bg.play(applicationContext, q, q.indexOfFirst { it.first == f })
+        }
+
+        if (links.isEmpty()) {
+            root.addView(tv("No shortcuts yet.\nLong-press a video or audio file in the vault and choose Add to Quick folder.", 15f, DIM).apply {
+                gravity = Gravity.CENTER; setPadding(dp(24), dp(48), dp(24), 0)
+            }, lp(-1, 0, 1f))
+        } else {
+            val lv = ListView(this).apply {
+                divider = null; dividerHeight = dp(8)
+                selector = ColorDrawable(Color.TRANSPARENT)
+                clipToPadding = false; setPadding(0, dp(4), 0, dp(8))
+            }
+            adp = object : BaseAdapter() {
+                override fun getCount() = links.size
+                override fun getItem(i: Int) = links[i]
+                override fun getItemId(i: Int) = i.toLong()
+                override fun getView(i: Int, cv: View?, p: ViewGroup?): View {
+                    val q = links[i]
+                    val f = File(vaultDir, q.p)
+                    val ok = f.exists()
+                    val playing = ok && Bg.mp != null && Bg.queue.getOrNull(Bg.idx)?.first == f
+                    val row = LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(14), dp(10), dp(8), dp(10))
+                        background = press(shape(PLATE, dp(16), if (playing) BRASS else 0))
+                    }
+                    row.addView(Glyph(3), lp(dp(34), dp(34)).apply { rightMargin = dp(12) })
+                    val t = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+                    t.addView(tv(q.n, 16f, if (playing) BRASS else BONE).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                    t.addView(tv(if (ok) "↳ " + q.p else "File not found", 12f, DIM).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+                    row.addView(t, lp(0, -2, 1f))
+                    row.addView(btn("Go to") {
+                        if (!ok) toast("That file is missing") else showVault(f.parentFile!!, f, dp(120))
+                    }.apply { textSize = 13f; minWidth = 0; minimumWidth = 0; setPadding(dp(10), 0, dp(10), 0) }, lp(-2, dp(38)))
+                    row.addView(btn("⋯") {
+                        show(AlertDialog.Builder(this@MainActivity).setTitle(q.n)
+                            .setItems(arrayOf("Rename shortcut", "Remove from Quick folder")) { _, w ->
+                                if (w == 0) ask("Shortcut name", q.n) { n ->
+                                    val l = quickLoad(); l.firstOrNull { it.p == q.p }?.n = n; quickSave(l); showQuick()
+                                } else {
+                                    quickSave(quickLoad().filter { it.p != q.p }); showQuick()
+                                }
+                            })
+                    }.apply { minWidth = 0; minimumWidth = 0; setPadding(0, 0, 0, 0) }, lp(dp(40), dp(38)).apply { leftMargin = dp(6) })
+                    row.setOnClickListener { playAt(i) }
+                    return row
+                }
+            }
+            lv.adapter = adp
+            root.addView(lv, lp(-1, 0, 1f))
+        }
+        root.addView(mini, lp(-1, -2).apply { topMargin = dp(8) })
+
+        Bg.onChange = { updateMini(); adp?.notifyDataSetChanged() }
+        val tick = object : Runnable {
+            override fun run() { updateMini(); root.postDelayed(this, 500) }
+        }
+        quickTick = tick
+        root.postDelayed(tick, 500)
+        updateMini()
     }
 
     // ---------- Media viewer (images + videos, prev/next, fullscreen, zoom, slideshow) ----------
@@ -946,6 +1127,9 @@ class MainActivity : Activity() {
     private fun leaveViewer() {
         viewToken++
         ssOn = false; ssPaused = false; ssCancel(); keepOn(false)
+        Bg.onChange = null
+        quickTick?.let { root.removeCallbacks(it) }
+        quickTick = null
         stopMedia()
         if (full) setFull(false)
         onBack = null
@@ -1274,6 +1458,7 @@ class MainActivity : Activity() {
                 }
                 // The box only ticks. Tapping anywhere else on the row opens a folder.
                 val cb = CheckBox(this@MainActivity).apply {
+                    isFocusable = false
                     buttonTintList = tint
                     isChecked = pickSel.contains(f.path)
                     setOnClickListener {
@@ -1288,19 +1473,18 @@ class MainActivity : Activity() {
                 t.addView(tv(if (f.isDirectory) "Folder" else Formatter.formatShortFileSize(this@MainActivity, f.length()), 12f, DIM))
                 row.addView(t, lp(0, -2, 1f))
                 if (f.isDirectory) row.addView(tv("›", 22f, DIM))
+                // The row handles its own tap: folders open, files tick
+                row.setOnClickListener {
+                    if (f.isDirectory) browse(f, dest)
+                    else {
+                        if (!pickSel.add(f.path)) pickSel.remove(f.path)
+                        cb.isChecked = pickSel.contains(f.path)
+                        refresh()
+                    }
+                }
                 return row
             }
         }
-        lv.setOnItemClickListener { _, _, i, _ ->
-            val f = entries[i]
-            if (f.isDirectory) browse(f, dest)
-            else {
-                // tapping a file's row ticks it too
-                if (!pickSel.add(f.path)) pickSel.remove(f.path)
-                lv.invalidateViews(); refresh()
-            }
-        }
-
         val r1 = LinearLayout(this)
         hideBtn = btn("Hide ticked", 0) {
             val picked = pickSel.map { File(it) }.filter { it.exists() }
@@ -1356,11 +1540,47 @@ class MainActivity : Activity() {
     }
 }
 
-// Holds a video's player after the app is hidden, so only the sound carries on.
+// Holds the player that outlives the screen: a video's sound after you leave the app,
+// or the Quick folder's audio queue.
 private object Bg {
     var mp: MediaPlayer? = null
-    fun release() { try { mp?.release() } catch (e: Exception) { }; mp = null }
+    var queue: List<Pair<File, String>> = emptyList()   // file + the name you gave the shortcut
+    var idx = 0
+    var onChange: (() -> Unit)? = null
+    val title: String get() = queue.getOrNull(idx)?.second ?: ""
+
+    fun release() {
+        try { mp?.release() } catch (e: Exception) { }
+        mp = null; queue = emptyList(); idx = 0
+        onChange?.invoke()
+    }
     fun finish(c: Context) { release(); c.stopService(Intent(c, AudioService::class.java)) }
+
+    // Audio only: no surface is ever attached, so a video file plays just its sound
+    fun play(c: Context, q: List<Pair<File, String>>, i: Int) {
+        try { mp?.release() } catch (e: Exception) { }
+        mp = null
+        if (i < 0 || i >= q.size) { finish(c); return }
+        queue = q; idx = i
+        val p = MediaPlayer()
+        try {
+            p.setWakeMode(c, PowerManager.PARTIAL_WAKE_LOCK)
+            p.setDataSource(q[i].first.path)
+            p.setOnPreparedListener { it.start(); onChange?.invoke() }
+            p.setOnCompletionListener { next(c) }
+            p.setOnErrorListener { _, _, _ -> next(c); true }
+            mp = p
+            p.prepareAsync()
+        } catch (e: Exception) {
+            try { p.release() } catch (x: Exception) { }
+            mp = null
+            next(c)
+            return
+        }
+        try { c.startForegroundService(Intent(c, AudioService::class.java)) } catch (e: Exception) { }
+        onChange?.invoke()
+    }
+    fun next(c: Context) { if (idx + 1 < queue.size) play(c, queue, idx + 1) else finish(c) }
 }
 
 // Foreground service whose only job is to keep the process (and the audio) alive in the background.
@@ -1369,7 +1589,7 @@ class AudioService : Service() {
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
-        if (i?.action == "stop") { stopSelf(); return START_NOT_STICKY }
+        if (i?.action == "stop") { Bg.release(); stopSelf(); return START_NOT_STICKY }
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("bg", "Background audio", NotificationManager.IMPORTANCE_LOW))
         val stop = PendingIntent.getService(this, 0, Intent(this, AudioService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
@@ -1384,5 +1604,5 @@ class AudioService : Service() {
         return START_NOT_STICKY
     }
 
-    override fun onDestroy() { Bg.release(); super.onDestroy() }
+    override fun onDestroy() { super.onDestroy() }
 }
